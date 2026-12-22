@@ -1,0 +1,412 @@
+use core::mem::size_of;
+
+use aok::{OK, Void};
+use ihash::{HashMap, HashMapExt};
+use memento_hash::{
+  Error, MementoEntry, MementoHash, MementoSnapshot, NodeId, NodeRing, NodeRingSnapshot, ShardId,
+  bucket_in, jump_hash,
+};
+
+#[test]
+fn error_size_within_limit() {
+  assert!(size_of::<Error>() <= 96);
+}
+
+#[test]
+fn icode_roundtrip_node_and_shard() -> Void {
+  let node = NodeId(0x0123_4567_89AB_CDEF);
+  let node_raw = icode::encode(&node);
+  let node_back: NodeId = icode::decode(&node_raw)?;
+  assert_eq!(node, node_back);
+
+  let shard = ShardId(42);
+  let shard_raw = icode::encode(&shard);
+  let shard_back: ShardId = icode::decode(&shard_raw)?;
+  assert_eq!(shard, shard_back);
+  OK
+}
+
+#[test]
+fn jump_and_bucket_in_validation() -> Void {
+  assert_eq!(jump_hash(42, 0).unwrap_err(), Error::InvalidBinCount);
+  assert_eq!(bucket_in(b"abc", 0).unwrap_err(), Error::InvalidBinCount);
+  assert_eq!(jump_hash(99, 1)?, 0);
+  let b = bucket_in(b"tenant:1:table:2", 64)?;
+  assert!(b < 64);
+  assert_eq!(b, bucket_in(b"tenant:1:table:2", 64)?);
+  OK
+}
+
+#[test]
+fn memento_add_remove_and_lifo_restore() -> Void {
+  assert_eq!(MementoHash::new(0).unwrap_err(), Error::EmptyRing);
+
+  let mut m = MementoHash::new(4)?;
+  assert_eq!(m.active_len(), 4);
+  assert_eq!(m.capacity_len(), 4);
+
+  m.remove_bucket(3)?;
+  assert_eq!(m.active_len(), 3);
+  assert_eq!(m.capacity_len(), 3);
+  assert_eq!(m.remove_bucket(3).unwrap_err(), Error::BucketNotFound(3));
+
+  m.remove_bucket(1)?;
+  m.remove_bucket(0)?;
+  assert_eq!(m.active_len(), 1);
+  assert!(!m.is_active(0));
+  assert!(!m.is_active(1));
+  assert!(m.is_active(2));
+  assert_eq!(
+    m.remove_bucket(2).unwrap_err(),
+    Error::CannotRemoveLastBucket
+  );
+
+  assert_eq!(m.add_bucket()?, 0);
+  assert_eq!(m.add_bucket()?, 1);
+  assert_eq!(m.add_bucket()?, 3);
+  assert_eq!(m.active_len(), 4);
+  assert_eq!(m.capacity_len(), 4);
+  OK
+}
+
+#[test]
+fn memento_monotonicity_and_minimal_migration() -> Void {
+  let init_n = 100u32;
+  let total_key = 20_000usize;
+  let mut m = MementoHash::new(init_n)?;
+  let key_li: Vec<String> = (0..total_key).map(|i| format!("key:{i:06}")).collect();
+  let before: Vec<u32> = key_li.iter().map(|k| m.bucket(k.as_bytes())).collect();
+
+  m.remove_bucket(42)?;
+  let after_rm: Vec<u32> = key_li.iter().map(|k| m.bucket(k.as_bytes())).collect();
+  let mut moved_rm = 0usize;
+  for (i, (&old, &new)) in before.iter().zip(after_rm.iter()).enumerate() {
+    assert_ne!(new, 42, "key {i} mapped to removed bucket");
+    if old != 42 {
+      assert_eq!(old, new, "surviving key {i} moved from {old} to {new}");
+    } else {
+      moved_rm += 1;
+    }
+  }
+  let frac_rm = moved_rm as f64 / total_key as f64;
+  assert!(
+    (0.005..=0.020).contains(&frac_rm),
+    "unexpected removal migration fraction {frac_rm}"
+  );
+
+  let restored = m.add_bucket()?;
+  assert_eq!(restored, 42);
+  let after_add: Vec<u32> = key_li.iter().map(|k| m.bucket(k.as_bytes())).collect();
+  let mut moved_add = 0usize;
+  for (i, (&old, &new)) in after_rm.iter().zip(after_add.iter()).enumerate() {
+    if new != 42 {
+      assert_eq!(old, new, "existing key {i} moved from {old} to {new}");
+    } else {
+      moved_add += 1;
+    }
+  }
+  assert_eq!(moved_add, moved_rm);
+  assert_eq!(before, after_add);
+  OK
+}
+
+#[test]
+fn memento_balance_after_churn() -> Void {
+  let mut m = MementoHash::new(120)?;
+  for b in [
+    5, 11, 23, 37, 41, 59, 60, 73, 88, 95, 102, 110, 114, 118, 2, 19, 44, 67, 81, 99,
+  ] {
+    m.remove_bucket(b)?;
+  }
+  assert_eq!(m.active_len(), 100);
+
+  let total = 50_000usize;
+  let mut count_map: HashMap<u32, usize> = HashMap::new();
+  for i in 0..total {
+    let key = format!("tenant:{i}");
+    let b = m.bucket(key.as_bytes());
+    assert!(m.is_active(b));
+    *count_map.entry(b).or_insert(0) += 1;
+  }
+  assert_eq!(count_map.len(), 100);
+  let max_load = count_map.values().copied().max().unwrap_or(0) as f64;
+  let avg_load = total as f64 / 100.0;
+  let ratio = max_load / avg_load;
+  assert!(ratio < 1.25, "load imbalance ratio {ratio} >= 1.25");
+  OK
+}
+
+#[test]
+fn node_ring_churn_and_errors() -> Void {
+  assert_eq!(NodeRing::new(&[]).unwrap_err(), Error::EmptyRing);
+  assert_eq!(
+    NodeRing::new(&[NodeId(1), NodeId(1)]).unwrap_err(),
+    Error::DuplicateNode(NodeId(1))
+  );
+
+  let mut ring = NodeRing::new(&[NodeId(30), NodeId(10), NodeId(20)])?;
+  assert_eq!(
+    ring.active_node_li(),
+    vec![NodeId(10), NodeId(20), NodeId(30)]
+  );
+  assert_eq!(
+    ring.add_node(NodeId(10)).unwrap_err(),
+    Error::DuplicateNode(NodeId(10))
+  );
+  assert_eq!(
+    ring.remove_node(NodeId(99)).unwrap_err(),
+    Error::NodeNotFound(NodeId(99))
+  );
+
+  let before_map: Vec<NodeId> = (0..1_000).map(|i| ring.route_shard(ShardId(i))).collect();
+  ring.remove_node(NodeId(20))?;
+  assert!(!ring.contains(NodeId(20)));
+  assert_eq!(ring.node_count(), 2);
+
+  for (i, &old_owner) in before_map.iter().enumerate() {
+    let new_owner = ring.route_shard(ShardId(i as u64));
+    assert_ne!(new_owner, NodeId(20));
+    if old_owner != NodeId(20) {
+      assert_eq!(old_owner, new_owner);
+    }
+  }
+
+  let k_owner = ring.route_key(b"orders/42");
+  assert!(k_owner == NodeId(10) || k_owner == NodeId(30));
+
+  ring.add_node(NodeId(40))?;
+  assert_eq!(ring.node_count(), 3);
+  assert!(ring.contains(NodeId(40)));
+  OK
+}
+
+#[test]
+fn memento_large_map_fallback_and_ring_shrink() -> Void {
+  let mut big = MementoHash::new(10_000)?;
+  for b in [10, 500, 4096, 8500, 9998] {
+    big.remove_bucket(b)?;
+  }
+  assert_eq!(big.active_len(), 9_995);
+  for i in 0..2_000u64 {
+    let slot = big.bucket_u64(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    assert!(big.is_active(slot));
+  }
+  assert_eq!(big.add_bucket()?, 9998);
+  assert_eq!(big.active_len(), 9_996);
+
+  let mut ring = NodeRing::new(&[NodeId(1), NodeId(2), NodeId(3)])?;
+  assert_eq!(ring.remove_node(NodeId(3))?, 2);
+  assert_eq!(ring.node_count(), 2);
+  assert_eq!(ring.add_node(NodeId(4))?, 2);
+  assert_eq!(ring.route_shard(ShardId(99)), ring.route_shard(ShardId(99)));
+  OK
+}
+
+#[test]
+fn snapshot_preserves_incremental_slots_counterexample_2_3_plus_1() -> Void {
+  let mut inc = NodeRing::new(&[NodeId(2), NodeId(3)])?;
+  assert_eq!(inc.add_node(NodeId(1))?, 2);
+  assert_eq!(
+    inc.slot_table(),
+    vec![Some(NodeId(2)), Some(NodeId(3)), Some(NodeId(1))]
+  );
+  assert_eq!(inc.slot_of(NodeId(2)), Some(0));
+  assert_eq!(inc.slot_of(NodeId(3)), Some(1));
+  assert_eq!(inc.slot_of(NodeId(1)), Some(2));
+
+  // Sorted rebuild produces different slots and different key ownership.
+  let rebuilt = NodeRing::new(&[NodeId(1), NodeId(2), NodeId(3)])?;
+  assert_eq!(
+    rebuilt.slot_table(),
+    vec![Some(NodeId(1)), Some(NodeId(2)), Some(NodeId(3))]
+  );
+  assert_ne!(inc.slot_table(), rebuilt.slot_table());
+  let mut rebuilt_diff = 0usize;
+  for i in 0..10_000u64 {
+    if inc.route_shard(ShardId(i)) != rebuilt.route_shard(ShardId(i)) {
+      rebuilt_diff += 1;
+    }
+  }
+  assert!(rebuilt_diff > 0);
+
+  // Snapshot roundtrip through icode preserves exact slots and 10,000-key routing.
+  let snap = inc.snapshot();
+  let raw = icode::encode(&snap);
+  let decoded: NodeRingSnapshot = icode::decode(&raw)?;
+  let restored = NodeRing::from_snapshot(&decoded)?;
+  assert_eq!(restored.slot_table(), inc.slot_table());
+  for i in 0..10_000u64 {
+    assert_eq!(
+      restored.route_shard(ShardId(i)),
+      inc.route_shard(ShardId(i))
+    );
+  }
+  OK
+}
+
+#[test]
+fn snapshot_preserves_lifo_replacement_chain_and_future_ops() -> Void {
+  let mut ring = NodeRing::new(&[NodeId(2), NodeId(3), NodeId(4), NodeId(5)])?;
+  ring.add_node(NodeId(1))?;
+  ring.remove_node(NodeId(3))?;
+  ring.remove_node(NodeId(4))?;
+  ring.add_node(NodeId(6))?;
+  ring.remove_node(NodeId(2))?;
+
+  let snap = ring.snapshot();
+  let raw = icode::encode(&snap);
+  let decoded: NodeRingSnapshot = icode::decode(&raw)?;
+  let mut restored = NodeRing::from_snapshot(&decoded)?;
+  assert_eq!(restored.slot_table(), ring.slot_table());
+  assert_eq!(restored.snapshot(), snap);
+
+  for i in 0..10_000u64 {
+    assert_eq!(
+      restored.route_shard(ShardId(i)),
+      ring.route_shard(ShardId(i))
+    );
+  }
+
+  // Subsequent LIFO add/remove operations must behave identically.
+  assert_eq!(restored.add_node(NodeId(7))?, ring.add_node(NodeId(7))?);
+  assert_eq!(restored.add_node(NodeId(8))?, ring.add_node(NodeId(8))?);
+  assert_eq!(
+    restored.remove_node(NodeId(5))?,
+    ring.remove_node(NodeId(5))?
+  );
+  assert_eq!(restored.slot_table(), ring.slot_table());
+  for i in 0..10_000u64 {
+    assert_eq!(
+      restored.route_shard(ShardId(i)),
+      ring.route_shard(ShardId(i))
+    );
+  }
+  OK
+}
+
+#[test]
+fn snapshot_validation_rejects_corrupt_states() {
+  // Empty b_array_size.
+  let empty = MementoSnapshot {
+    b_array_size: 0,
+    last_removed: 0,
+    removed_li: Vec::new(),
+  };
+  assert_eq!(
+    MementoHash::from_snapshot(&empty).unwrap_err(),
+    Error::EmptyRing
+  );
+
+  // Wrong sentinel on empty chain.
+  let bad_sentinel = MementoSnapshot {
+    b_array_size: 3,
+    last_removed: 1,
+    removed_li: Vec::new(),
+  };
+  assert_eq!(
+    MementoHash::from_snapshot(&bad_sentinel).unwrap_err(),
+    Error::InvalidReplacementChain(1)
+  );
+
+  // Cyclic chain.
+  let cyclic = MementoSnapshot {
+    b_array_size: 4,
+    last_removed: 1,
+    removed_li: vec![
+      MementoEntry {
+        bucket: 1,
+        replacer: 2,
+        prev_removed: 2,
+      },
+      MementoEntry {
+        bucket: 2,
+        replacer: 3,
+        prev_removed: 1,
+      },
+    ],
+  };
+  assert_eq!(
+    MementoHash::from_snapshot(&cyclic).unwrap_err(),
+    Error::InvalidReplacementChain(1)
+  );
+
+  // Orphan entry not reachable from last_removed.
+  let orphan = MementoSnapshot {
+    b_array_size: 4,
+    last_removed: 1,
+    removed_li: vec![
+      MementoEntry {
+        bucket: 1,
+        replacer: 2,
+        prev_removed: 4,
+      },
+      MementoEntry {
+        bucket: 2,
+        replacer: 3,
+        prev_removed: 4,
+      },
+    ],
+  };
+  assert_eq!(
+    MementoHash::from_snapshot(&orphan).unwrap_err(),
+    Error::InvalidReplacementChain(4)
+  );
+
+  // Wrong replacer value.
+  let bad_replacer = MementoSnapshot {
+    b_array_size: 3,
+    last_removed: 0,
+    removed_li: vec![MementoEntry {
+      bucket: 0,
+      replacer: 1,
+      prev_removed: 3,
+    }],
+  };
+  assert_eq!(
+    MementoHash::from_snapshot(&bad_replacer).unwrap_err(),
+    Error::InvalidReplacementChain(0)
+  );
+
+  // Mismatched slot table length.
+  let valid_eng = MementoHash::new(2).unwrap().snapshot();
+  let bad_len = NodeRingSnapshot {
+    engine: valid_eng.clone(),
+    slot_li: vec![Some(NodeId(1))],
+  };
+  assert_eq!(
+    NodeRing::from_snapshot(&bad_len).unwrap_err(),
+    Error::InvalidSnapshotSlot(1)
+  );
+
+  // Active slot mapped to None.
+  let active_none = NodeRingSnapshot {
+    engine: valid_eng.clone(),
+    slot_li: vec![Some(NodeId(1)), None],
+  };
+  assert_eq!(
+    NodeRing::from_snapshot(&active_none).unwrap_err(),
+    Error::InvalidSnapshotSlot(1)
+  );
+
+  // Duplicate active node.
+  let dup_node = NodeRingSnapshot {
+    engine: valid_eng,
+    slot_li: vec![Some(NodeId(1)), Some(NodeId(1))],
+  };
+  assert_eq!(
+    NodeRing::from_snapshot(&dup_node).unwrap_err(),
+    Error::DuplicateNode(NodeId(1))
+  );
+
+  // Removed slot populated with Some(node).
+  let mut m = MementoHash::new(3).unwrap();
+  m.remove_bucket(1).unwrap();
+  let rm_some = NodeRingSnapshot {
+    engine: m.snapshot(),
+    slot_li: vec![Some(NodeId(1)), Some(NodeId(2)), Some(NodeId(3))],
+  };
+  assert_eq!(
+    NodeRing::from_snapshot(&rm_some).unwrap_err(),
+    Error::InvalidSnapshotSlot(1)
+  );
+}
