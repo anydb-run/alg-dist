@@ -2,7 +2,7 @@
 
 use memento_hash::NodeId;
 
-use crate::proposal::{FIRST_STEP, LEADER_PRIORITY, MAX_STEP, PriorityRng, Proposal, Step};
+use crate::proposal::{FIRST_STEP, LEADER_PRIORITY, MAX_STEP, PriorityRng, Proposal, Step, ValueKey};
 
 const INLINE_PEER_CAP: usize = 15;
 
@@ -167,6 +167,7 @@ pub struct SlotProposer {
   quorum: usize,
   role: ProposerRole,
   step: Step,
+  own_key: ValueKey,
   working: Proposal,
   reply_mask: ReplyMask,
   reply_count: usize,
@@ -187,6 +188,7 @@ impl SlotProposer {
     let slice = peer_li.as_ref();
     let n = slice.len();
     let quorum = n / 2 + 1;
+    let own_key = value.key;
     let working = Proposal {
       priority: LEADER_PRIORITY,
       ..value
@@ -198,6 +200,7 @@ impl SlotProposer {
       quorum,
       role,
       step: FIRST_STEP,
+      own_key,
       working,
       reply_mask: ReplyMask::new(n),
       reply_count: 0,
@@ -214,6 +217,12 @@ impl SlotProposer {
   #[inline]
   pub const fn step(&self) -> Step {
     self.step
+  }
+
+  /// Returns the unique key of the original local proposal driven by this proposer.
+  #[inline]
+  pub const fn own_key(&self) -> ValueKey {
+    self.own_key
   }
 
   /// Returns the request prepared for recorder `peer` at the current step.

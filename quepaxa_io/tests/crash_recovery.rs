@@ -4,8 +4,8 @@ use aok::{OK, Void};
 use ihash::{HashMap, HashMapExt};
 use memento_hash::NodeId;
 use quepaxa_io::{
-  Action, ConsensusCfg, ConsensusErr, Envelope, Input, PersistId, PersistMode, PersistRecord,
-  Replica, Slot, Snapshot, crc32,
+  Action, ConsensusCfg, ConsensusErr, DropReason, Envelope, Input, PersistId, PersistMode,
+  PersistRecord, Replica, Slot, Snapshot, crc32,
 };
 
 #[ctor::ctor(unsafe)]
@@ -141,12 +141,20 @@ impl CrashCluster {
         }
         Action::Send(env) => self.queue.push_back(env),
         Action::Commit { slot, payload, .. } => self.record_commit(node, slot, payload),
-        Action::NeedSnapshot { .. } => {}
+        Action::SnapshotInstalled(_) | Action::Dropped { .. } | Action::NeedSnapshot { .. } => {}
       }
     }
-    if !crashed && let Some(rep) = self.replica_map.get_mut(&node) {
+    if !crashed {
       for id in ack_li {
-        let _ = rep.step(Input::Persisted(id)).unwrap();
+        let follow = self
+          .replica_map
+          .get_mut(&node)
+          .unwrap()
+          .step(Input::Persisted(id))
+          .unwrap();
+        if !follow.is_empty() {
+          self.apply_act(node, follow);
+        }
       }
     }
   }
@@ -327,6 +335,42 @@ fn install_snapshot_crash_and_validation() -> Void {
   assert_eq!(
     Replica::recover(cfg_for(NodeId(5), &member_li), &bad_records, 42).unwrap_err(),
     ConsensusErr::CorruptSnapshot
+  );
+
+  // Verify InstallSnapshot does NOT advance in-memory state before Persisted arrives,
+  // and StorageFailed permanently fences the replica without mutating state.
+  let mut rep2 = Replica::new(cfg_for(NodeId(5), &member_li))?;
+  let (prop_key, prop_acts) = rep2.propose(b"in-flight".to_vec())?;
+  assert!(!prop_acts.is_empty());
+  let snap_acts = rep2.step(Input::InstallSnapshot(good))?;
+  assert_eq!(rep2.next_commit_slot(), Slot(0));
+  assert_eq!(rep2.snap_through(), None);
+  let snap_pid = match &snap_acts[0] {
+    Action::Persist { id, .. } => *id,
+    _ => panic!("expected Replace Persist"),
+  };
+
+  // Feed StorageFailed: replica permanently fences and drops unfinished proposal.
+  let fenced_acts = rep2.step(Input::StorageFailed)?;
+  assert!(rep2.is_fenced());
+  assert_eq!(rep2.snap_through(), None);
+  assert_eq!(rep2.next_commit_slot(), Slot(0));
+  assert!(fenced_acts.contains(&Action::Dropped {
+    key: prop_key,
+    slot: Some(Slot(0)),
+    reason: DropReason::Fenced,
+  }));
+  assert_eq!(
+    rep2.propose(b"after-fence".to_vec()).unwrap_err(),
+    ConsensusErr::Fenced
+  );
+  assert_eq!(
+    rep2.step(Input::Persisted(snap_pid)).unwrap_err(),
+    ConsensusErr::Fenced
+  );
+  assert_eq!(
+    rep2.compact_through(Slot(0), Vec::new()).unwrap_err(),
+    ConsensusErr::Fenced
   );
   OK
 }

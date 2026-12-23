@@ -1,0 +1,139 @@
+//! Public configuration, inputs, outputs, and internal persistence buffers for [`crate::Replica`].
+
+use memento_hash::NodeId;
+
+use crate::{
+  durable::{PersistId, PersistMode, PersistRecord, Snapshot},
+  msg::Envelope,
+  proposal::{Slot, ValueKey},
+};
+
+/// Maximum witness group size enforced during configuration validation.
+pub const MAX_WITNESS_MEMBER: usize = 15;
+
+/// Configuration for a single witness [`crate::Replica`].
+#[derive(Debug, Clone)]
+pub struct ConsensusCfg {
+  /// Identifier of the local replica.
+  pub self_id: NodeId,
+  /// Complete witness member list (sorted internally; 1..=15 unique nodes).
+  pub member_li: Vec<NodeId>,
+  /// Logical ticks between retransmitting unanswered `RecordReq` messages.
+  pub retransmit_tick: u64,
+  /// Logical ticks between liveness heartbeats.
+  pub heartbeat_tick: u64,
+  /// Maximum allowed proposal payload length in bytes.
+  pub max_payload_byte: usize,
+}
+
+/// External event fed into [`crate::Replica::step`].
+#[derive(Debug, Clone)]
+pub enum Input {
+  /// Incoming network envelope from a peer.
+  Msg(Envelope),
+  /// One discrete scheduler tick.
+  Tick,
+  /// Local request to replicate an opaque command payload.
+  Propose {
+    /// Command bytes to replicate.
+    payload: Vec<u8>,
+  },
+  /// Application snapshot fetched from a peer after [`Action::NeedSnapshot`].
+  InstallSnapshot(Snapshot),
+  /// Durability acknowledgment for an earlier [`Action::Persist`].
+  Persisted(PersistId),
+  /// Signals that an earlier [`Action::Persist`] failed, permanently fencing the replica.
+  StorageFailed,
+}
+
+/// Why a locally proposed [`ValueKey`] will not emit a local [`Action::Commit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DropReason {
+  /// Another proposal won contention for the target slot.
+  Preempted,
+  /// A peer snapshot covered the slot before a local decision was observed.
+  SnapshotCovered,
+  /// The replica fenced itself before completion.
+  Fenced,
+}
+
+/// External side effect emitted by [`crate::Replica::step`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+  /// Persist `records` according to `mode`, then send `then`, then emit [`Input::Persisted`].
+  Persist {
+    /// Completion token to report back via [`Input::Persisted`].
+    id: PersistId,
+    /// Append incremental records or atomically replace prior durable state.
+    mode: PersistMode,
+    /// Durable records to persist before releasing `then`.
+    records: Vec<PersistRecord>,
+    /// Outbound envelopes strictly gated on `records` reaching durable storage.
+    then: Vec<Envelope>,
+  },
+  /// Send an addressed message immediately (no new durability required).
+  Send(Envelope),
+  /// Apply a contiguously decided and persisted slot to the local state machine.
+  Commit {
+    /// Committed slot index.
+    slot: Slot,
+    /// Globally unique value key.
+    key: ValueKey,
+    /// Agreed command payload.
+    payload: Vec<u8>,
+  },
+  /// Installed peer snapshot reached durable storage and replaced local state through `through_slot`.
+  SnapshotInstalled(Snapshot),
+  /// Local proposal dropped without emitting [`Action::Commit`].
+  Dropped {
+    /// Unique key of the local proposal.
+    key: ValueKey,
+    /// Contended slot, if assigned.
+    slot: Option<Slot>,
+    /// Reason the proposal will not commit locally.
+    reason: DropReason,
+  },
+  /// Fetch a peer's snapshot covering at least `through` and pass it to [`Input::InstallSnapshot`].
+  NeedSnapshot {
+    /// Peer holding a newer snapshot.
+    peer: NodeId,
+    /// Minimum snapshot coverage slot.
+    through: Slot,
+  },
+}
+
+pub(super) struct StepBuf {
+  pub(super) dur_rec: Vec<PersistRecord>,
+  pub(super) gated_env: Vec<Envelope>,
+  pub(super) pre_act: Vec<Action>,
+  pub(super) pending_commits: Vec<(Slot, ValueKey, Vec<u8>)>,
+  pub(super) scheduled_next_commit: u64,
+}
+
+impl StepBuf {
+  pub(super) fn new(next_commit_slot: u64) -> Self {
+    Self {
+      dur_rec: Vec::new(),
+      gated_env: Vec::new(),
+      pre_act: Vec::new(),
+      pending_commits: Vec::new(),
+      scheduled_next_commit: next_commit_slot,
+    }
+  }
+}
+
+pub(super) enum PersistEffect {
+  Commits {
+    entries: Vec<(Slot, ValueKey, Vec<u8>)>,
+    new_next_commit: u64,
+  },
+  Compact {
+    through: Slot,
+  },
+  InstallSnapshot(Snapshot),
+}
+
+pub(super) struct PendingPersist {
+  pub(super) slots: Vec<Slot>,
+  pub(super) effects: Vec<PersistEffect>,
+}

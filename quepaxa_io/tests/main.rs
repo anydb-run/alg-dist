@@ -6,8 +6,8 @@ use ihash::{HashMap, HashMapExt};
 use log::info;
 use memento_hash::NodeId;
 use quepaxa_io::{
-  Action, ConsensusCfg, ConsensusErr, Envelope, Input, MAX_WITNESS_MEMBER, PersistMode,
-  PersistRecord, Replica, Slot,
+  Action, ConsensusCfg, ConsensusErr, DropReason, Envelope, Input, MAX_WITNESS_MEMBER, Msg,
+  PersistMode, PersistRecord, Replica, Slot, Snapshot, ValueKey,
 };
 
 #[ctor::ctor(unsafe)]
@@ -22,6 +22,8 @@ struct SimCluster {
   replica_map: HashMap<NodeId, Replica>,
   disk_map: HashMap<NodeId, Vec<PersistRecord>>,
   log_map: HashMap<NodeId, Vec<LogEntry>>,
+  dropped_map: HashMap<NodeId, Vec<(ValueKey, Option<Slot>, DropReason)>>,
+  installed_snap_map: HashMap<NodeId, Vec<Snapshot>>,
   queue: VecDeque<Envelope>,
   blocked_map: HashMap<(NodeId, NodeId), bool>,
   need_snap_li: Vec<(NodeId, NodeId, Slot)>,
@@ -50,6 +52,8 @@ impl SimCluster {
       replica_map,
       disk_map,
       log_map,
+      dropped_map: HashMap::new(),
+      installed_snap_map: HashMap::new(),
       queue: VecDeque::new(),
       blocked_map: HashMap::new(),
       need_snap_li: Vec::new(),
@@ -99,14 +103,30 @@ impl SimCluster {
         Action::Commit { slot, payload, .. } => {
           self.log_map.entry(node).or_default().push((slot, payload));
         }
+        Action::SnapshotInstalled(snap) => {
+          self.installed_snap_map.entry(node).or_default().push(snap);
+        }
+        Action::Dropped { key, slot, reason } => {
+          self
+            .dropped_map
+            .entry(node)
+            .or_default()
+            .push((key, slot, reason));
+        }
         Action::NeedSnapshot { peer, through } => {
           self.need_snap_li.push((node, peer, through));
         }
       }
     }
-    if let Some(rep) = self.replica_map.get_mut(&node) {
-      for id in ack_li {
-        let _ = rep.step(Input::Persisted(id)).unwrap();
+    for id in ack_li {
+      let follow_li = self
+        .replica_map
+        .get_mut(&node)
+        .unwrap()
+        .step(Input::Persisted(id))
+        .unwrap();
+      if !follow_li.is_empty() {
+        self.apply_act(node, follow_li);
       }
     }
   }
@@ -409,5 +429,147 @@ fn snapshot_install_and_catch_up() -> Void {
     sim.log_map[&NodeId(5)],
     vec![(Slot(3), b"after-snap".to_vec())]
   );
+  OK
+}
+
+#[test]
+fn concurrent_contention_notifies_preempted_proposer() -> Void {
+  let mut sim = SimCluster::new(3);
+  let k1 = sim
+    .replica_map
+    .get_mut(&NodeId(1))
+    .unwrap()
+    .propose(b"leader-val".to_vec())?;
+  let k2 = sim
+    .replica_map
+    .get_mut(&NodeId(2))
+    .unwrap()
+    .propose(b"follower-val".to_vec())?;
+  sim.apply_act(NodeId(1), Vec::new());
+  // Deliver leader-1 first so slot 0 decides k1, then settle follower-2.
+  let act1 = sim
+    .replica_map
+    .get_mut(&NodeId(1))
+    .unwrap()
+    .propose(b"leader-val-2".to_vec())?;
+  sim.apply_act(NodeId(1), act1.1);
+  // Start fresh 3-node cluster where leader 1 and follower 2 both contend on slot 0.
+  let mut sim2 = SimCluster::new(3);
+  let (key1, act_p1) = sim2
+    .replica_map
+    .get_mut(&NodeId(1))
+    .unwrap()
+    .propose(b"from-1".to_vec())?;
+  let (key2, act_p2) = sim2
+    .replica_map
+    .get_mut(&NodeId(2))
+    .unwrap()
+    .propose(b"from-2".to_vec())?;
+  sim2.apply_act(NodeId(1), act_p1);
+  sim2.drain(200);
+  sim2.apply_act(NodeId(2), act_p2);
+  sim2.settle(8);
+  assert_eq!(sim2.log_map[&NodeId(1)], vec![(Slot(0), b"from-1".to_vec())]);
+  assert_eq!(sim2.log_map[&NodeId(2)], vec![(Slot(0), b"from-1".to_vec())]);
+  let dropped = &sim2.dropped_map[&NodeId(2)];
+  assert!(
+    dropped.contains(&(key2, Some(Slot(0)), DropReason::Preempted)),
+    "expected follower proposal {key2:?} to be notified Preempted, got {dropped:?}"
+  );
+  let _ = (k1, k2, key1);
+  OK
+}
+
+#[test]
+fn heartbeat_and_commit_wait_for_persistence() -> Void {
+  let members = vec![NodeId(1), NodeId(2), NodeId(3)];
+  let cfg = ConsensusCfg {
+    self_id: NodeId(1),
+    member_li: members,
+    retransmit_tick: 10,
+    heartbeat_tick: 1,
+    max_payload_byte: 4096,
+  };
+  let mut rep = Replica::new(cfg)?;
+  let (_key, act_li) = rep.propose(b"slot-0".to_vec())?;
+  let mut pids = Vec::new();
+  for act in act_li {
+    if let Action::Persist { id, .. } = act {
+      pids.push(id);
+    }
+  }
+  assert!(!pids.is_empty());
+  for id in pids {
+    let _ = rep.step(Input::Persisted(id))?;
+  }
+
+  // Deliver quorum RecordReply for Slot(0) so it decides, WITHOUT acking the Persist yet.
+  let prop = quepaxa_io::Proposal {
+    priority: quepaxa_io::LEADER_PRIORITY,
+    key: ValueKey {
+      origin: NodeId(1),
+      seq: 1,
+    },
+    payload: b"slot-0".to_vec(),
+  };
+  let reply_env = Envelope {
+    from: NodeId(2),
+    to: NodeId(1),
+    msg: Msg::RecordReply {
+      slot: Slot(0),
+      req_step: quepaxa_io::FIRST_STEP,
+      summary: quepaxa_io::Summary {
+        step: quepaxa_io::FIRST_STEP,
+        first: Some(prop.clone()),
+        prev_agg: Some(prop),
+      },
+    },
+  };
+  let dec_actions = rep.step(Input::Msg(reply_env))?;
+  // Commit must NOT be emitted before Persist completes, and committed_slot stays None.
+  assert!(!dec_actions.iter().any(|a| matches!(a, Action::Commit { .. })));
+  assert_eq!(rep.committed_slot(), None);
+  let decide_pid = dec_actions
+    .iter()
+    .find_map(|a| match a {
+      Action::Persist { id, .. } => Some(*id),
+      _ => None,
+    })
+    .unwrap();
+
+  // Heartbeat tick while Decided Persist is in-flight must NOT advertise Slot(0).
+  let tick_actions = rep.step(Input::Tick)?;
+  assert!(!tick_actions.iter().any(|a| matches!(
+    a,
+    Action::Send(Envelope {
+      msg: Msg::Heartbeat {
+        committed_slot: Some(_),
+        ..
+      },
+      ..
+    })
+  )));
+
+  // Ack Persist -> Commit(Slot(0)) is emitted and Heartbeat advertises Some(Slot(0)).
+  let commit_actions = rep.step(Input::Persisted(decide_pid))?;
+  assert!(commit_actions.iter().any(|a| matches!(
+    a,
+    Action::Commit {
+      slot: Slot(0),
+      ..
+    }
+  )));
+  assert_eq!(rep.committed_slot(), Some(Slot(0)));
+  let tick2_actions = rep.step(Input::Tick)?;
+  assert!(tick2_actions.iter().any(|a| matches!(
+    a,
+    Action::Send(Envelope {
+      msg: Msg::Heartbeat {
+        committed_slot: Some(Slot(0)),
+        ..
+      },
+      ..
+    })
+  )));
   OK
 }

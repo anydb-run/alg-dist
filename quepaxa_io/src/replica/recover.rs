@@ -38,7 +38,7 @@ impl Replica {
           {
             rep.snap_through = Some(slot);
             rep.note_known_slot(slot);
-            rep.prune_through(slot);
+            rep.prune_through(slot, false, &mut Vec::new());
           }
         }
         PersistRecord::Snapshot(snap) => {
@@ -51,7 +51,7 @@ impl Replica {
           }
           rep.next_commit_slot = rep.next_commit_slot.max(through.0.saturating_add(1));
           rep.note_known_slot(through);
-          rep.prune_through(through);
+          rep.prune_through(through, false, &mut Vec::new());
         }
         PersistRecord::Register { slot, register } => {
           if rep.snap_through.is_none_or(|s| *slot > s) {
@@ -77,6 +77,7 @@ impl Replica {
         }
       }
     }
+    rep.durable_next_commit_slot = rep.next_commit_slot;
     if let Some(last_committed) = rep.next_commit_slot.checked_sub(1) {
       rep.note_known_slot(Slot(last_committed));
     }
@@ -86,18 +87,32 @@ impl Replica {
   /// Exports a full self-contained checkpoint suitable for atomic replace persistence.
   #[must_use]
   pub fn export_checkpoint(&self, snap: Option<Snapshot>) -> Vec<PersistRecord> {
+    self.export_checkpoint_at(snap, self.snap_through, self.durable_next_commit_slot)
+  }
+
+  pub(super) fn export_checkpoint_at(
+    &self,
+    snap: Option<Snapshot>,
+    snap_through: Option<Slot>,
+    next_commit_slot: u64,
+  ) -> Vec<PersistRecord> {
     let mut records = Vec::with_capacity(2 + self.register_map.len() + self.decided_map.len());
     records.push(PersistRecord::Meta {
       member_li: self.member_li.clone(),
       tick_now: self.tick_now,
       next_seq: self.next_seq,
-      next_commit_slot: self.next_commit_slot,
-      snap_through: self.snap_through,
+      next_commit_slot,
+      snap_through,
     });
     if let Some(s) = snap {
       records.push(PersistRecord::Snapshot(s));
     }
-    let mut reg_slots: Vec<Slot> = self.register_map.keys().copied().collect();
+    let mut reg_slots: Vec<Slot> = self
+      .register_map
+      .keys()
+      .copied()
+      .filter(|&slot| snap_through.is_none_or(|s| slot > s))
+      .collect();
     reg_slots.sort_unstable();
     for slot in reg_slots {
       if let Some(reg) = self.register_map.get(&slot) {
@@ -108,6 +123,9 @@ impl Replica {
       }
     }
     for (&slot, proposal) in &self.decided_map {
+      if snap_through.is_some_and(|s| slot <= s) {
+        continue;
+      }
       records.push(PersistRecord::Decided {
         slot,
         proposal: proposal.clone(),

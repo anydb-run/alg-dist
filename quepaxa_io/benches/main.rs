@@ -162,7 +162,9 @@ fn bench_cluster_commit(
       let compact_at = replica_li[proposer_idx].committed_slot();
       if let Some(s) = compact_at {
         for r in &mut replica_li {
-          let _ = r.compact_through(s, Vec::new());
+          if let Ok((_, Action::Persist { id, .. })) = r.compact_through(s, Vec::new()) {
+            let _ = r.step(Input::Persisted(id));
+          }
         }
       }
       committed_in_epoch = 0;
@@ -182,12 +184,18 @@ fn bench_cluster_commit(
           }
           Action::Send(env) => queue.push_back(env),
           Action::Commit { .. } => commit_count += 1,
-          Action::NeedSnapshot { .. } => {}
+          Action::SnapshotInstalled(_) | Action::Dropped { .. } | Action::NeedSnapshot { .. } => {}
         }
       }
     }
     while let Some((idx, id)) = ack_li.pop() {
-      let _ = replica_li[idx].step(Input::Persisted(id));
+      if let Ok(follow) = replica_li[idx].step(Input::Persisted(id)) {
+        for act in follow {
+          if matches!(act, Action::Commit { .. }) {
+            commit_count += 1;
+          }
+        }
+      }
     }
     while let Some(env) = queue.pop_front() {
       if let Some(&idx) = id_to_idx.get(&env.to)
@@ -201,11 +209,19 @@ fn bench_cluster_commit(
             }
             Action::Send(next) => queue.push_back(next),
             Action::Commit { .. } => commit_count += 1,
-            Action::NeedSnapshot { .. } => {}
+            Action::SnapshotInstalled(_)
+            | Action::Dropped { .. }
+            | Action::NeedSnapshot { .. } => {}
           }
         }
         while let Some((ack_idx, id)) = ack_li.pop() {
-          let _ = replica_li[ack_idx].step(Input::Persisted(id));
+          if let Ok(follow) = replica_li[ack_idx].step(Input::Persisted(id)) {
+            for act in follow {
+              if matches!(act, Action::Commit { .. }) {
+                commit_count += 1;
+              }
+            }
+          }
         }
       }
     }

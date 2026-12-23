@@ -32,7 +32,7 @@ fn apply_actions(
       }
       Action::Send(env) => queue.push_back(env),
       Action::Commit { slot, payload, .. } => commit_li.push((node, slot, payload)),
-      Action::NeedSnapshot { .. } => {}
+      Action::SnapshotInstalled(_) | Action::Dropped { .. } | Action::NeedSnapshot { .. } => {}
     }
   }
 }
@@ -76,9 +76,10 @@ fn main() -> Result<(), Box<dyn StdError>> {
     }
 
     while !ack_li.is_empty() || !queue.is_empty() {
-      for (node, pid) in ack_li.drain(..) {
-        if let Some(rep) = replica_map.get_mut(&node) {
-          let _ = rep.step(Input::Persisted(pid))?;
+      for (node, pid) in core::mem::take(&mut ack_li) {
+        if let (Some(rep), Some(disk)) = (replica_map.get_mut(&node), disk_map.get_mut(&node)) {
+          let follow = rep.step(Input::Persisted(pid))?;
+          apply_actions(node, follow, disk, &mut queue, &mut ack_li, &mut commit_li);
         }
       }
       if let Some(env) = queue.pop_front() {

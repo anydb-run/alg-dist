@@ -1,4 +1,5 @@
 //! Sans-IO QuePaxa witness-group consensus engine.
+#![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod durable;
@@ -17,4 +18,4 @@ pub use proposal::{
 };
 pub use proposer::{Progress, ProposerRole, Reply, SlotProposer};
 pub use register::{Register, Summary};
-pub use replica::{Action, ConsensusCfg, Input, MAX_WITNESS_MEMBER, Replica};
+pub use replica::{Action, ConsensusCfg, DropReason, Input, MAX_WITNESS_MEMBER, Replica};
