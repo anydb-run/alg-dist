@@ -84,7 +84,10 @@ impl Snapshot {
   #[inline]
   pub fn verify(&self) -> bool {
     crc32(&self.state_byte) == self.crc32
-      && self.voter_cfg.as_ref().is_none_or(|vc| vc.validate().is_ok())
+      && self
+        .voter_cfg
+        .as_ref()
+        .is_none_or(|vc| vc.validate().is_ok())
   }
 }
 

@@ -172,7 +172,12 @@ impl ConfigCmd {
       return None;
     }
     let body_end = raw.len() - 4;
-    let want_crc = u32::from_le_bytes([raw[body_end], raw[body_end + 1], raw[body_end + 2], raw[body_end + 3]]);
+    let want_crc = u32::from_le_bytes([
+      raw[body_end],
+      raw[body_end + 1],
+      raw[body_end + 2],
+      raw[body_end + 3],
+    ]);
     if crc32(&raw[..body_end]) != want_crc {
       return None;
     }

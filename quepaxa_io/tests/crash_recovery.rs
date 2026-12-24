@@ -5,8 +5,8 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
 use quepaxa_io::{
   Action, ConsensusCfg, ConsensusErr, DropReason, Envelope, FIRST_STEP, Input, LEADER_PRIORITY,
-  Msg, PersistId, PersistMode, PersistRecord, Proposal, Replica, Slot, Snapshot, Summary,
-  ValueKey, VoterPhase, crc32,
+  Msg, PersistId, PersistMode, PersistRecord, Proposal, Replica, Slot, Snapshot, Summary, ValueKey,
+  VoterPhase, crc32,
 };
 
 #[ctor::ctor(unsafe)]
@@ -106,7 +106,12 @@ impl CrashCluster {
         break;
       }
       match act {
-        Action::Persist { id, mode, records, then } => {
+        Action::Persist {
+          id,
+          mode,
+          records,
+          then,
+        } => {
           let crash = self
             .next_crash
             .take_if(|(target, _)| *target == node)
@@ -449,7 +454,12 @@ impl ReconfigSim {
     let mut ack_li = Vec::new();
     for act in act_li {
       match act {
-        Action::Persist { id, mode, records, then } => {
+        Action::Persist {
+          id,
+          mode,
+          records,
+          then,
+        } => {
           let disk = self.disk_map.entry(node).or_default();
           match mode {
             PersistMode::Append => disk.extend(records),
@@ -476,7 +486,9 @@ impl ReconfigSim {
             set.len()
           );
         }
-        Action::NeedSnapshot { peer, through } => { self.need_snap_li.push((node, peer, through)); }
+        Action::NeedSnapshot { peer, through } => {
+          self.need_snap_li.push((node, peer, through));
+        }
         Action::SnapshotInstalled(_) | Action::ConfigChanged(_) | Action::Dropped { .. } => {}
       }
     }
@@ -533,16 +545,29 @@ fn spoof_votes_from(
 ) {
   let fake_prop = Proposal {
     priority: LEADER_PRIORITY,
-    key: ValueKey { origin: from, seq: 999 },
+    key: ValueKey {
+      origin: from,
+      seq: 999,
+    },
     payload: b"rogue-vote".to_vec(),
   };
   for &to in targets {
     let req = Envelope {
       from,
       to,
-      msg: Msg::RecordReq { slot, step: FIRST_STEP, cfg_epoch, proposal: fake_prop.clone() },
+      msg: Msg::RecordReq {
+        slot,
+        step: FIRST_STEP,
+        cfg_epoch,
+        proposal: fake_prop.clone(),
+      },
     };
-    let acts = sim.replica_map.get_mut(&to).unwrap().step(Input::Msg(req)).unwrap();
+    let acts = sim
+      .replica_map
+      .get_mut(&to)
+      .unwrap()
+      .step(Input::Msg(req))
+      .unwrap();
     sim.apply_act(to, acts);
     let reply = Envelope {
       from,
@@ -551,10 +576,19 @@ fn spoof_votes_from(
         slot,
         req_step: FIRST_STEP,
         cfg_epoch,
-        summary: Summary { step: FIRST_STEP, first: Some(fake_prop.clone()), prev_agg: Some(fake_prop.clone()) },
+        summary: Summary {
+          step: FIRST_STEP,
+          first: Some(fake_prop.clone()),
+          prev_agg: Some(fake_prop.clone()),
+        },
       },
     };
-    let acts2 = sim.replica_map.get_mut(&to).unwrap().step(Input::Msg(reply)).unwrap();
+    let acts2 = sim
+      .replica_map
+      .get_mut(&to)
+      .unwrap()
+      .step(Input::Msg(reply))
+      .unwrap();
     sim.apply_act(to, acts2);
   }
 }
@@ -586,7 +620,12 @@ fn if33_abc_to_abd_handoff_partitions_crashes_and_vote_rejection() -> Void {
   }
   sim.isolate(&[d], &[a, b, c]);
   assert_eq!(
-    sim.replica_map.get_mut(&d).unwrap().propose(b"d-early".to_vec()).unwrap_err(),
+    sim
+      .replica_map
+      .get_mut(&d)
+      .unwrap()
+      .propose(b"d-early".to_vec())
+      .unwrap_err(),
     ConsensusErr::NotVoter(d)
   );
   assert_eq!(
@@ -601,7 +640,11 @@ fn if33_abc_to_abd_handoff_partitions_crashes_and_vote_rejection() -> Void {
   // Spoofed votes from uncaught-up D must yield 0 valid votes; ABC still decides slot 3 under partition & restarts.
   spoof_votes_from(&mut sim, d, &[a, b, c], Slot(3), 0);
   sim.isolate(&[c, d], &[a, b]);
-  let (_, acts3) = sim.replica_map.get_mut(&a).unwrap().propose(b"pre-catchup-3".to_vec())?;
+  let (_, acts3) = sim
+    .replica_map
+    .get_mut(&a)
+    .unwrap()
+    .propose(b"pre-catchup-3".to_vec())?;
   sim.apply_act(a, acts3);
   sim.settle(6);
   assert_eq!(sim.replica_map[&a].committed_slot(), Some(Slot(3)));
@@ -616,7 +659,11 @@ fn if33_abc_to_abd_handoff_partitions_crashes_and_vote_rejection() -> Void {
   sim.heal();
   sim.settle(8);
   assert_eq!(sim.replica_map[&d].committed_slot(), Some(Slot(3)));
-  let joint_acts = sim.replica_map.get_mut(&a).unwrap().propose_joint(vec![a, b, d])?;
+  let joint_acts = sim
+    .replica_map
+    .get_mut(&a)
+    .unwrap()
+    .propose_joint(vec![a, b, d])?;
   sim.apply_act(a, joint_acts);
   sim.settle(8);
   let joint_slot = sim.replica_map[&a].committed_slot().unwrap();
@@ -634,8 +681,16 @@ fn if33_abc_to_abd_handoff_partitions_crashes_and_vote_rejection() -> Void {
   sim.heal();
   sim.isolate(&[a, d], &[b, c]);
   let next_s = sim.replica_map[&a].next_commit_slot();
-  let (_, ad_acts) = sim.replica_map.get_mut(&a).unwrap().propose(b"ad-stall".to_vec())?;
-  let (_, bc_acts) = sim.replica_map.get_mut(&b).unwrap().propose(b"bc-stall".to_vec())?;
+  let (_, ad_acts) = sim
+    .replica_map
+    .get_mut(&a)
+    .unwrap()
+    .propose(b"ad-stall".to_vec())?;
+  let (_, bc_acts) = sim
+    .replica_map
+    .get_mut(&b)
+    .unwrap()
+    .propose(b"bc-stall".to_vec())?;
   sim.apply_act(a, ad_acts);
   sim.apply_act(b, bc_acts);
   sim.settle(8);
@@ -685,7 +740,11 @@ fn if33_abc_to_abd_handoff_partitions_crashes_and_vote_rejection() -> Void {
   );
   // Majority {A, D} (with B partitioned) decides post_slot cleanly!
   sim.isolate(&[b, c], &[a, d]);
-  let (_, post_acts) = sim.replica_map.get_mut(&a).unwrap().propose(b"abd-live".to_vec())?;
+  let (_, post_acts) = sim
+    .replica_map
+    .get_mut(&a)
+    .unwrap()
+    .propose(b"abd-live".to_vec())?;
   sim.apply_act(a, post_acts);
   sim.settle(8);
   assert_eq!(sim.replica_map[&a].committed_slot(), Some(post_slot));
@@ -713,13 +772,27 @@ fn if33_snapshot_install_across_reconfig_and_non_voter_invariance() -> Void {
   // Ordinary non-voter learners never alter voting config, quorum, or epoch.
   let cfg_before = sim.replica_map[&a].committed_cfg().clone();
   for non_voter in [NodeId(50), NodeId(51)] {
-    let acts = sim.replica_map.get_mut(&a).unwrap().add_learner(non_voter)?;
+    let acts = sim
+      .replica_map
+      .get_mut(&a)
+      .unwrap()
+      .add_learner(non_voter)?;
     sim.apply_act(a, acts);
     assert_eq!(sim.replica_map[&a].committed_cfg(), &cfg_before);
     assert_eq!(sim.replica_map[&a].quorum(), 2);
     assert_eq!(sim.replica_map[&a].member_li(), &[a, b, c]);
-    spoof_votes_from(&mut sim, non_voter, &[a, b, c], Slot(2), cfg_before.cfg_epoch);
-    sim.replica_map.get_mut(&a).unwrap().remove_learner(non_voter)?;
+    spoof_votes_from(
+      &mut sim,
+      non_voter,
+      &[a, b, c],
+      Slot(2),
+      cfg_before.cfg_epoch,
+    );
+    sim
+      .replica_map
+      .get_mut(&a)
+      .unwrap()
+      .remove_learner(non_voter)?;
   }
 
   // Full auto-finalized begin_reconfig ABC -> ABD, then compact through post-reconfig slot.
@@ -729,7 +802,11 @@ fn if33_snapshot_install_across_reconfig_and_non_voter_invariance() -> Void {
     sim.apply_act(id, acts);
   }
   sim.settle(6);
-  let reconf_acts = sim.replica_map.get_mut(&a).unwrap().begin_reconfig(vec![a, b, d])?;
+  let reconf_acts = sim
+    .replica_map
+    .get_mut(&a)
+    .unwrap()
+    .begin_reconfig(vec![a, b, d])?;
   sim.apply_act(a, reconf_acts);
   sim.settle(12);
   assert_eq!(sim.replica_map[&a].member_li(), &[a, b, d]);
@@ -754,7 +831,10 @@ fn if33_snapshot_install_across_reconfig_and_non_voter_invariance() -> Void {
   let inst_acts = rep_e.step(Input::InstallSnapshot(snap))?;
   let mut disk_e = Vec::new();
   for act in inst_acts {
-    if let Action::Persist { id, mode, records, .. } = act {
+    if let Action::Persist {
+      id, mode, records, ..
+    } = act
+    {
       match mode {
         PersistMode::Append => disk_e.extend(records),
         PersistMode::Replace => disk_e = records,
@@ -817,7 +897,11 @@ fn if33_live_gate_slot_handoff_no_initial_commit_and_crash_restart() -> Void {
   }
   sim.isolate(&[d], &[a, b, c]);
 
-  let reconf_acts = sim.replica_map.get_mut(&a).unwrap().begin_reconfig(vec![a, b, d])?;
+  let reconf_acts = sim
+    .replica_map
+    .get_mut(&a)
+    .unwrap()
+    .begin_reconfig(vec![a, b, d])?;
   assert!(!has_config_persist(&reconf_acts));
   sim.apply_act(a, reconf_acts);
 
@@ -841,10 +925,16 @@ fn if33_live_gate_slot_handoff_no_initial_commit_and_crash_restart() -> Void {
     },
   };
   let hb_acts = sim.replica_map.get_mut(&a).unwrap().step(Input::Msg(hb4))?;
-  assert!(!has_config_persist(&hb_acts), "stale gate_slot 4 triggered premature Joint");
+  assert!(
+    !has_config_persist(&hb_acts),
+    "stale gate_slot 4 triggered premature Joint"
+  );
   sim.apply_act(a, hb_acts);
   let tick_acts = sim.replica_map.get_mut(&a).unwrap().step(Input::Tick)?;
-  assert!(!has_config_persist(&tick_acts), "tick triggered premature Joint with D at 4");
+  assert!(
+    !has_config_persist(&tick_acts),
+    "tick triggered premature Joint with D at 4"
+  );
   sim.apply_act(a, tick_acts);
   assert!(!sim.replica_map[&a].committed_cfg().is_joint());
   assert_eq!(sim.replica_map[&a].committed_cfg().cfg_epoch, 0);

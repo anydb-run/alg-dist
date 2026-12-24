@@ -470,8 +470,14 @@ fn concurrent_contention_notifies_preempted_proposer() -> Void {
   sim2.drain(200);
   sim2.apply_act(NodeId(2), act_p2);
   sim2.settle(8);
-  assert_eq!(sim2.log_map[&NodeId(1)], vec![(Slot(0), b"from-1".to_vec())]);
-  assert_eq!(sim2.log_map[&NodeId(2)], vec![(Slot(0), b"from-1".to_vec())]);
+  assert_eq!(
+    sim2.log_map[&NodeId(1)],
+    vec![(Slot(0), b"from-1".to_vec())]
+  );
+  assert_eq!(
+    sim2.log_map[&NodeId(2)],
+    vec![(Slot(0), b"from-1".to_vec())]
+  );
   let dropped = &sim2.dropped_map[&NodeId(2)];
   assert!(
     dropped.contains(&(key2, Some(Slot(0)), DropReason::Preempted)),
@@ -529,7 +535,11 @@ fn heartbeat_and_commit_wait_for_persistence() -> Void {
   };
   let dec_actions = rep.step(Input::Msg(reply_env))?;
   // Commit must NOT be emitted before Persist completes, and committed_slot stays None.
-  assert!(!dec_actions.iter().any(|a| matches!(a, Action::Commit { .. })));
+  assert!(
+    !dec_actions
+      .iter()
+      .any(|a| matches!(a, Action::Commit { .. }))
+  );
   assert_eq!(rep.committed_slot(), None);
   let decide_pid = dec_actions
     .iter()
@@ -554,13 +564,11 @@ fn heartbeat_and_commit_wait_for_persistence() -> Void {
 
   // Ack Persist -> Commit(Slot(0)) is emitted and Heartbeat advertises Some(Slot(0)).
   let commit_actions = rep.step(Input::Persisted(decide_pid))?;
-  assert!(commit_actions.iter().any(|a| matches!(
-    a,
-    Action::Commit {
-      slot: Slot(0),
-      ..
-    }
-  )));
+  assert!(
+    commit_actions
+      .iter()
+      .any(|a| matches!(a, Action::Commit { slot: Slot(0), .. }))
+  );
   assert_eq!(rep.committed_slot(), Some(Slot(0)));
   let tick2_actions = rep.step(Input::Tick)?;
   assert!(tick2_actions.iter().any(|a| matches!(

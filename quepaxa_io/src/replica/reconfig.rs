@@ -218,7 +218,9 @@ impl Replica {
     if !self.committed_cfg.is_voter(self.self_id) {
       return Err(ConsensusErr::NotVoter(self.self_id));
     }
-    if self.committed_cfg.is_joint() || self.reconfig_state.is_some() || self.has_uncommitted_config()
+    if self.committed_cfg.is_joint()
+      || self.reconfig_state.is_some()
+      || self.has_uncommitted_config()
     {
       return Err(ConsensusErr::ReconfigInProgress);
     }
@@ -254,30 +256,27 @@ impl Replica {
   }
 
   pub(super) fn has_uncommitted_config(&self) -> bool {
-    self
-      .decided_map
-      .iter()
-      .any(|(&s, p)| s.0 >= self.durable_next_commit_slot && ConfigCmd::is_config_payload(&p.payload))
-      || self.proposer_map.iter().any(|(&s, p)| {
-        s.0 >= self.durable_next_commit_slot
-          && (p.is_config_proposal()
-            || self
-              .register_map
-              .get(&s)
-              .and_then(|r| r.first.as_ref())
-              .is_some_and(|prop| ConfigCmd::is_config_payload(&prop.payload)))
-      })
-      || self.register_map.iter().any(|(&s, r)| {
-        s.0 >= self.durable_next_commit_slot
-          && (r
-            .first
+    self.decided_map.iter().any(|(&s, p)| {
+      s.0 >= self.durable_next_commit_slot && ConfigCmd::is_config_payload(&p.payload)
+    }) || self.proposer_map.iter().any(|(&s, p)| {
+      s.0 >= self.durable_next_commit_slot
+        && (p.is_config_proposal()
+          || self
+            .register_map
+            .get(&s)
+            .and_then(|r| r.first.as_ref())
+            .is_some_and(|prop| ConfigCmd::is_config_payload(&prop.payload)))
+    }) || self.register_map.iter().any(|(&s, r)| {
+      s.0 >= self.durable_next_commit_slot
+        && (r
+          .first
+          .as_ref()
+          .is_some_and(|prop| ConfigCmd::is_config_payload(&prop.payload))
+          || r
+            .agg
             .as_ref()
-            .is_some_and(|prop| ConfigCmd::is_config_payload(&prop.payload))
-            || r
-              .agg
-              .as_ref()
-              .is_some_and(|prop| ConfigCmd::is_config_payload(&prop.payload)))
-      })
+            .is_some_and(|prop| ConfigCmd::is_config_payload(&prop.payload)))
+    })
   }
 
   pub(super) fn uncommitted_config_slot_below(&self, slot: Slot) -> bool {
@@ -309,10 +308,9 @@ impl Replica {
       return false;
     }
     match (cmd, &slot_cfg.phase) {
-      (
-        ConfigCmd::Joint { old_li, new_li, .. },
-        VoterPhase::Single { voter_li },
-      ) => old_li == voter_li && new_li != voter_li,
+      (ConfigCmd::Joint { old_li, new_li, .. }, VoterPhase::Single { voter_li }) => {
+        old_li == voter_li && new_li != voter_li
+      }
       (
         ConfigCmd::Finalize { new_li, .. },
         VoterPhase::Joint {
@@ -397,7 +395,8 @@ impl Replica {
       payload: cmd.encode(),
     };
     let spec = quorum_spec_for(&slot_cfg);
-    let proposer = SlotProposer::new_with_epoch(spec, slot_cfg.cfg_epoch, role, value, &mut self.rng);
+    let proposer =
+      SlotProposer::new_with_epoch(spec, slot_cfg.cfg_epoch, role, value, &mut self.rng);
     self.proposer_map.insert(slot, proposer);
     let mut buf = StepBuf::new(self.next_commit_slot);
     buf.dur_rec.push(crate::durable::PersistRecord::Seq {
@@ -408,7 +407,11 @@ impl Replica {
     slot
   }
 
-  pub(super) fn apply_committed_config(&mut self, slot: Slot, payload: &[u8]) -> Option<VoterConfig> {
+  pub(super) fn apply_committed_config(
+    &mut self,
+    slot: Slot,
+    payload: &[u8],
+  ) -> Option<VoterConfig> {
     let cmd = ConfigCmd::decode(payload)?;
     let effective_slot = Slot(slot.0.saturating_add(1));
     if cmd.cfg_epoch() <= self.committed_cfg.cfg_epoch {

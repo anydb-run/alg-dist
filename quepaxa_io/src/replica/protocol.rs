@@ -185,7 +185,8 @@ impl Replica {
       payload,
     };
     let spec = quorum_spec_for(&slot_cfg);
-    let proposer = SlotProposer::new_with_epoch(spec, slot_cfg.cfg_epoch, role, value, &mut self.rng);
+    let proposer =
+      SlotProposer::new_with_epoch(spec, slot_cfg.cfg_epoch, role, value, &mut self.rng);
     self.proposer_map.insert(slot, proposer);
     self.live_proposals.insert(key, Some(slot));
     let mut buf = StepBuf::new(self.next_commit_slot);
@@ -490,7 +491,13 @@ impl Replica {
         },
       };
       if self.unpersisted_slots.contains_key(&slot) {
-        self.emit_persist(PersistMode::Append, Vec::new(), vec![reply_env], Vec::new(), out);
+        self.emit_persist(
+          PersistMode::Append,
+          Vec::new(),
+          vec![reply_env],
+          Vec::new(),
+          out,
+        );
       } else {
         out.push(Action::Send(reply_env));
       }
@@ -551,7 +558,13 @@ impl Replica {
         out,
       );
     } else if self.unpersisted_slots.contains_key(&slot) {
-      self.emit_persist(PersistMode::Append, Vec::new(), vec![reply_env], Vec::new(), out);
+      self.emit_persist(
+        PersistMode::Append,
+        Vec::new(),
+        vec![reply_env],
+        Vec::new(),
+        out,
+      );
     } else {
       out.push(Action::Send(reply_env));
     }
@@ -663,7 +676,8 @@ impl Replica {
 
   pub(super) fn on_tick_inner(&mut self, drive_reconfig: bool, out: &mut Vec<Action>) {
     self.tick_now = self.tick_now.saturating_add(1);
-    if self.tick_now.is_multiple_of(self.retransmit_tick) && self.committed_cfg.is_voter(self.self_id)
+    if self.tick_now.is_multiple_of(self.retransmit_tick)
+      && self.committed_cfg.is_voter(self.self_id)
     {
       let mut env_li = Vec::new();
       for (&slot, proposer) in &self.proposer_map {
@@ -678,7 +692,9 @@ impl Replica {
     }
     if self.tick_now.is_multiple_of(self.heartbeat_tick) {
       let committed = self.heartbeat_committed_slot();
-      if committed.is_some() || !self.committed_cfg.is_voter(self.self_id) || !self.learner_set.is_empty()
+      if committed.is_some()
+        || !self.committed_cfg.is_voter(self.self_id)
+        || !self.learner_set.is_empty()
       {
         let peers = self.comm_peer_li();
         out.reserve(peers.len());
@@ -707,9 +723,11 @@ impl Replica {
     if !snap.verify() {
       return Err(ConsensusErr::CorruptSnapshot);
     }
-    let min_local = self
-      .next_commit_slot
-      .max(self.pending_snap_through.map_or(0, |s| s.0.saturating_add(1)));
+    let min_local = self.next_commit_slot.max(
+      self
+        .pending_snap_through
+        .map_or(0, |s| s.0.saturating_add(1)),
+    );
     if snap.through_slot.0 < min_local {
       return Err(ConsensusErr::StaleSnapshot {
         snap_slot: snap.through_slot,
@@ -717,7 +735,9 @@ impl Replica {
       });
     }
     let target_through = snap.through_slot;
-    let target_next = self.next_commit_slot.max(target_through.0.saturating_add(1));
+    let target_next = self
+      .next_commit_slot
+      .max(target_through.0.saturating_add(1));
     self.pending_snap_through = Some(target_through);
     let target_cfg = snap
       .voter_cfg

@@ -347,11 +347,7 @@ impl Replica {
     id
   }
 
-  fn track_persist(
-    &mut self,
-    records: &[PersistRecord],
-    effects: Vec<PersistEffect>,
-  ) -> PersistId {
+  fn track_persist(&mut self, records: &[PersistRecord], effects: Vec<PersistEffect>) -> PersistId {
     let id = self.alloc_persist_id();
     let mut slots = Vec::new();
     for rec in records {
@@ -457,11 +453,7 @@ impl Replica {
       let extra: Vec<(ValueKey, Option<Slot>)> = self
         .live_proposals
         .iter()
-        .filter_map(|(&k, &slot)| {
-          slot
-            .filter(|&s| s <= through)
-            .map(|s| (k, Some(s)))
-        })
+        .filter_map(|(&k, &slot)| slot.filter(|&s| s <= through).map(|s| (k, Some(s))))
         .collect();
       for (key, s) in dropped_keys {
         if self.live_proposals.remove(&key).is_some() {
