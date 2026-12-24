@@ -106,6 +106,7 @@ impl SimCluster {
         Action::SnapshotInstalled(snap) => {
           self.installed_snap_map.entry(node).or_default().push(snap);
         }
+        Action::ConfigChanged(_) => {}
         Action::Dropped { key, slot, reason } => {
           self
             .dropped_map
@@ -518,6 +519,7 @@ fn heartbeat_and_commit_wait_for_persistence() -> Void {
     msg: Msg::RecordReply {
       slot: Slot(0),
       req_step: quepaxa_io::FIRST_STEP,
+      cfg_epoch: 0,
       summary: quepaxa_io::Summary {
         step: quepaxa_io::FIRST_STEP,
         first: Some(prop.clone()),

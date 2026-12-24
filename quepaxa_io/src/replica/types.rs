@@ -3,6 +3,7 @@
 use memento_hash::NodeId;
 
 use crate::{
+  config::VoterConfig,
   durable::{PersistId, PersistMode, PersistRecord, Snapshot},
   msg::Envelope,
   proposal::{Slot, ValueKey},
@@ -10,6 +11,9 @@ use crate::{
 
 /// Maximum witness group size enforced during configuration validation.
 pub const MAX_WITNESS_MEMBER: usize = 15;
+
+/// Maximum slot gap allowed ahead of `next_commit_slot` for pipelined recording.
+pub(super) const MAX_PIPELINE_GAP: u64 = 64;
 
 /// Configuration for a single witness [`crate::Replica`].
 #[derive(Debug, Clone)]
@@ -84,6 +88,8 @@ pub enum Action {
   },
   /// Installed peer snapshot reached durable storage and replaced local state through `through_slot`.
   SnapshotInstalled(Snapshot),
+  /// Committed voter configuration transitioned at `effective_slot`.
+  ConfigChanged(VoterConfig),
   /// Local proposal dropped without emitting [`Action::Commit`].
   Dropped {
     /// Unique key of the local proposal.
@@ -136,4 +142,19 @@ pub(super) enum PersistEffect {
 pub(super) struct PendingPersist {
   pub(super) slots: Vec<Slot>,
   pub(super) effects: Vec<PersistEffect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ReconfigStage {
+  WaitingCatchup,
+  JointInFlight { slot: Slot },
+  FinalizeInFlight { slot: Slot },
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingReconfig {
+  pub(super) target_li: Vec<NodeId>,
+  pub(super) candidate_li: Vec<NodeId>,
+  pub(super) auto_finalize: bool,
+  pub(super) stage: ReconfigStage,
 }

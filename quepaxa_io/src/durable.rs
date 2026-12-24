@@ -3,6 +3,7 @@
 use memento_hash::NodeId;
 
 use crate::{
+  config::VoterConfig,
   proposal::{Proposal, Slot},
   register::Register,
 };
@@ -49,6 +50,8 @@ pub struct Snapshot {
   pub state_byte: Vec<u8>,
   /// IEEE CRC32 checksum computed over `state_byte`.
   pub crc32: u32,
+  /// Committed voter configuration governing slots after `through_slot`, when recorded.
+  pub voter_cfg: Option<VoterConfig>,
 }
 
 impl Snapshot {
@@ -60,14 +63,28 @@ impl Snapshot {
       through_slot,
       state_byte,
       crc32: checksum,
+      voter_cfg: None,
     }
   }
 
-  /// Verifies that `crc32` matches `state_byte`.
+  /// Constructs a checksummed snapshot paired with the committed voter configuration at `through_slot + 1`.
+  #[must_use]
+  pub fn new_with_cfg(through_slot: Slot, state_byte: Vec<u8>, voter_cfg: VoterConfig) -> Self {
+    let checksum = crc32(&state_byte);
+    Self {
+      through_slot,
+      state_byte,
+      crc32: checksum,
+      voter_cfg: Some(voter_cfg),
+    }
+  }
+
+  /// Verifies that `crc32` matches `state_byte` and any embedded voter configuration is valid.
   #[must_use]
   #[inline]
   pub fn verify(&self) -> bool {
     crc32(&self.state_byte) == self.crc32
+      && self.voter_cfg.as_ref().is_none_or(|vc| vc.validate().is_ok())
   }
 }
 
@@ -124,7 +141,7 @@ pub enum PersistRecord {
   Snapshot(Snapshot),
   /// Checkpoint header capturing witness membership, logical clock, and watermarks.
   Meta {
-    /// Sorted witness group member list.
+    /// Genesis sorted witness group member list.
     member_li: Vec<NodeId>,
     /// Logical tick clock at checkpoint time.
     tick_now: u64,
@@ -134,5 +151,7 @@ pub enum PersistRecord {
     next_commit_slot: u64,
     /// Highest compacted snapshot slot, if any.
     snap_through: Option<Slot>,
+    /// Committed voter configuration at checkpoint time, if reconfigured or explicit.
+    voter_cfg: Option<VoterConfig>,
   },
 }

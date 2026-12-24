@@ -1,21 +1,24 @@
 //! Sans-IO QuePaxa witness replica state machine.
 
+mod protocol;
+mod reconfig;
 mod recover;
 mod types;
 
-use std::collections::{BTreeMap, btree_map::Entry as BTreeEntry};
+use std::collections::BTreeMap;
 
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
 
 pub use self::types::{Action, ConsensusCfg, DropReason, Input, MAX_WITNESS_MEMBER};
-use self::types::{PendingPersist, PersistEffect, StepBuf};
+use self::types::{PendingPersist, PendingReconfig, PersistEffect, StepBuf};
 use crate::{
+  config::{VoterConfig, normalize_voter_li},
   durable::{PersistId, PersistMode, PersistRecord, Snapshot},
   error::{ConsensusErr, ConsensusResult},
   msg::{Envelope, Msg},
-  proposal::{FIRST_STEP, MAX_STEP, PriorityRng, Proposal, Slot, Step, ValueKey},
-  proposer::{Progress, ProposerRole, Reply, SlotProposer},
+  proposal::{PriorityRng, Proposal, Slot, ValueKey},
+  proposer::SlotProposer,
   register::Register,
 };
 
@@ -23,9 +26,16 @@ use crate::{
 #[derive(Debug)]
 pub struct Replica {
   self_id: NodeId,
+  initial_voter_li: Vec<NodeId>,
+  committed_cfg: VoterConfig,
+  cfg_history: Vec<VoterConfig>,
   member_li: Vec<NodeId>,
   member_set: HashSet<NodeId>,
   preferred_leader: NodeId,
+  learner_set: HashSet<NodeId>,
+  peer_committed: HashMap<NodeId, Slot>,
+  peer_seen: HashSet<NodeId>,
+  reconfig_state: Option<PendingReconfig>,
   retransmit_tick: u64,
   heartbeat_tick: u64,
   max_payload_byte: usize,
@@ -58,31 +68,44 @@ impl core::fmt::Debug for PendingPersist {
 }
 
 impl Replica {
-  /// Validates `cfg` and constructs a fresh witness replica.
+  /// Validates `cfg` and constructs a fresh voting witness replica.
   pub fn new(cfg: ConsensusCfg) -> ConsensusResult<Self> {
+    Self::build(cfg, false)
+  }
+
+  /// Validates `cfg` and constructs a non-voting catch-up candidate (`self_id` absent from `member_li`).
+  pub fn new_learner(cfg: ConsensusCfg) -> ConsensusResult<Self> {
+    Self::build(cfg, true)
+  }
+
+  fn build(cfg: ConsensusCfg, learner_mode: bool) -> ConsensusResult<Self> {
     if cfg.retransmit_tick == 0 || cfg.heartbeat_tick == 0 || cfg.max_payload_byte == 0 {
       return Err(ConsensusErr::InvalidConfig);
     }
-    if cfg.member_li.is_empty() || cfg.member_li.len() > MAX_WITNESS_MEMBER {
+    let initial_voter_li = normalize_voter_li(cfg.member_li)?;
+    let is_member = initial_voter_li.binary_search(&cfg.self_id).is_ok();
+    if learner_mode == is_member {
       return Err(ConsensusErr::InvalidMemberSet);
     }
-    let mut member_li = cfg.member_li;
-    member_li.sort_unstable();
+    let committed_cfg = VoterConfig::genesis(initial_voter_li.clone())?;
+    let member_li = committed_cfg.voter_li();
     let mut member_set = HashSet::with_capacity(member_li.len());
     for &id in &member_li {
-      if !member_set.insert(id) {
-        return Err(ConsensusErr::InvalidMemberSet);
-      }
+      member_set.insert(id);
     }
-    if !member_set.contains(&cfg.self_id) {
-      return Err(ConsensusErr::InvalidMemberSet);
-    }
-    let preferred_leader = member_li[0];
+    let preferred_leader = committed_cfg.preferred_leader();
     Ok(Self {
       self_id: cfg.self_id,
+      initial_voter_li,
+      cfg_history: vec![committed_cfg.clone()],
+      committed_cfg,
       member_li,
       member_set,
       preferred_leader,
+      learner_set: HashSet::new(),
+      peer_committed: HashMap::new(),
+      peer_seen: HashSet::new(),
+      reconfig_state: None,
       retransmit_tick: cfg.retransmit_tick,
       heartbeat_tick: cfg.heartbeat_tick,
       max_payload_byte: cfg.max_payload_byte,
@@ -112,7 +135,13 @@ impl Replica {
     self.self_id
   }
 
-  /// Returns the sorted witness member list.
+  /// Returns the genesis witness voter list configured at replica creation.
+  #[inline]
+  pub fn initial_voter_li(&self) -> &[NodeId] {
+    &self.initial_voter_li
+  }
+
+  /// Returns the sorted current committed voter list.
   #[inline]
   pub fn member_li(&self) -> &[NodeId] {
     &self.member_li
@@ -124,10 +153,10 @@ impl Replica {
     self.tick_now
   }
 
-  /// Returns the majority quorum size.
+  /// Returns the majority (or joint intersecting) quorum size of the committed configuration.
   #[inline]
-  pub const fn quorum(&self) -> usize {
-    self.member_li.len() / 2 + 1
+  pub fn quorum(&self) -> usize {
+    self.committed_cfg.quorum()
   }
 
   /// Returns the deterministic preferred leader for round-1 fast path.
@@ -218,12 +247,31 @@ impl Replica {
         next_commit: Slot(self.durable_next_commit_slot),
       });
     }
-    let snap = Snapshot::new(slot, state_byte);
-    let target_snap = Some(self.snap_through.map_or(slot, |prev| prev.max(slot)));
-    if self.pending_snap_through.is_none_or(|prev| slot > prev) {
-      self.pending_snap_through = Some(slot);
+    if let Some(cur_snap) = self.snap_through
+      && slot <= cur_snap
+    {
+      return Err(ConsensusErr::StaleSnapshot {
+        snap_slot: slot,
+        local_slot: cur_snap,
+      });
     }
-    let records = self.export_checkpoint_at(Some(snap.clone()), target_snap, self.durable_next_commit_slot);
+    if let Some(pending_snap) = self.pending_snap_through
+      && slot <= pending_snap
+    {
+      return Err(ConsensusErr::StaleSnapshot {
+        snap_slot: slot,
+        local_slot: pending_snap,
+      });
+    }
+    let next_cfg = self.config_at(Slot(slot.0.saturating_add(1))).clone();
+    let snap = Snapshot::new_with_cfg(slot, state_byte, next_cfg);
+    self.pending_snap_through = Some(slot);
+    let records = self.export_checkpoint_with_cfg(
+      Some(snap.clone()),
+      Some(slot),
+      self.durable_next_commit_slot,
+      self.committed_cfg.clone(),
+    );
     let id = self.track_persist(&records, vec![PersistEffect::Compact { through: slot }]);
     let action = Action::Persist {
       id,
@@ -244,6 +292,30 @@ impl Replica {
     Ok((key, out))
   }
 
+  /// Advances one logical tick, optionally deferring persistence-producing auto-reconfig steps.
+  pub fn step_tick(&mut self, drive_reconfig: bool) -> ConsensusResult<Vec<Action>> {
+    if self.fenced {
+      return Err(ConsensusErr::Fenced);
+    }
+    let mut out = Vec::new();
+    self.on_tick_inner(drive_reconfig, &mut out);
+    Ok(out)
+  }
+
+  /// Processes durability completion for `id`, gating auto-reconfig on `can_drive_reconfig(emitted_persists)`.
+  pub fn step_persisted_with(
+    &mut self,
+    id: PersistId,
+    can_drive_reconfig: impl FnOnce(usize) -> bool,
+  ) -> ConsensusResult<Vec<Action>> {
+    if self.fenced {
+      return Err(ConsensusErr::Fenced);
+    }
+    let mut out = Vec::new();
+    self.on_persisted_inner(id, can_drive_reconfig, &mut out);
+    Ok(out)
+  }
+
   /// Processes one external event and returns ordered side effects to execute.
   pub fn step(&mut self, input: Input) -> ConsensusResult<Vec<Action>> {
     if let Input::StorageFailed = input {
@@ -258,12 +330,12 @@ impl Replica {
     let mut out = Vec::new();
     match input {
       Input::Msg(env) => self.on_env(env, &mut out),
-      Input::Tick => self.on_tick(&mut out),
+      Input::Tick => self.on_tick_inner(true, &mut out),
       Input::Propose { payload } => {
         let _ = self.on_propose(payload, &mut out)?;
       }
       Input::InstallSnapshot(snap) => self.on_install_snapshot(snap, &mut out)?,
-      Input::Persisted(id) => self.on_persisted(id, &mut out),
+      Input::Persisted(id) => self.on_persisted_inner(id, |_| true, &mut out),
       Input::StorageFailed => {}
     }
     Ok(out)
@@ -275,7 +347,11 @@ impl Replica {
     id
   }
 
-  fn track_persist(&mut self, records: &[PersistRecord], effects: Vec<PersistEffect>) -> PersistId {
+  fn track_persist(
+    &mut self,
+    records: &[PersistRecord],
+    effects: Vec<PersistEffect>,
+  ) -> PersistId {
     let id = self.alloc_persist_id();
     let mut slots = Vec::new();
     for rec in records {
@@ -343,68 +419,6 @@ impl Replica {
     }
   }
 
-  fn on_persisted(&mut self, id: PersistId, out: &mut Vec<Action>) {
-    let Some(pending) = self.pending_persist.remove(&id) else {
-      return;
-    };
-    for slot in pending.slots {
-      if let Some(count) = self.unpersisted_slots.get_mut(&slot) {
-        if *count <= 1 {
-          self.unpersisted_slots.remove(&slot);
-        } else {
-          *count -= 1;
-        }
-      }
-    }
-    let mut check_drain = false;
-    for effect in pending.effects {
-      match effect {
-        PersistEffect::Commits {
-          entries,
-          new_next_commit,
-        } => {
-          self.durable_next_commit_slot = self.durable_next_commit_slot.max(new_next_commit);
-          for (slot, key, payload) in entries {
-            self.live_proposals.remove(&key);
-            if self.snap_through.is_none_or(|s| slot > s) {
-              out.push(Action::Commit { slot, key, payload });
-            }
-          }
-        }
-        PersistEffect::Compact { through } => {
-          if self.snap_through.is_none_or(|prev| through > prev) {
-            self.snap_through = Some(through);
-            self.prune_through(through, false, out);
-          }
-          if self.pending_snap_through == Some(through) {
-            self.pending_snap_through = None;
-          }
-        }
-        PersistEffect::InstallSnapshot(snap) => {
-          let through = snap.through_slot;
-          if self.snap_through.is_none_or(|prev| through > prev) {
-            self.snap_through = Some(through);
-          }
-          if self.pending_snap_through == Some(through) {
-            self.pending_snap_through = None;
-          }
-          let snap_next = through.0.saturating_add(1);
-          self.next_commit_slot = self.next_commit_slot.max(snap_next);
-          self.durable_next_commit_slot = self.durable_next_commit_slot.max(snap_next);
-          self.note_known_slot(through);
-          self.prune_through(through, true, out);
-          out.push(Action::SnapshotInstalled(snap));
-          check_drain = true;
-        }
-      }
-    }
-    if check_drain {
-      let mut buf = StepBuf::new(self.next_commit_slot);
-      self.drain_commit(&mut buf);
-      self.flush_step_buf(buf, out);
-    }
-  }
-
   #[inline]
   fn note_known_slot(&mut self, slot: Slot) {
     self.max_known_slot = Some(match self.max_known_slot {
@@ -422,469 +436,14 @@ impl Replica {
     Slot(next)
   }
 
-  fn on_propose(&mut self, payload: Vec<u8>, out: &mut Vec<Action>) -> ConsensusResult<ValueKey> {
-    if payload.len() > self.max_payload_byte {
-      return Err(ConsensusErr::PayloadTooLarge {
-        len: payload.len(),
-        max: self.max_payload_byte,
-      });
-    }
-    let slot = self.next_open_slot();
-    self.note_known_slot(slot);
-    let seq = self.next_seq;
-    self.next_seq = self.next_seq.saturating_add(1);
-    let role = if self.self_id == self.preferred_leader {
-      ProposerRole::Leader
-    } else {
-      ProposerRole::Follower
-    };
-    let key = ValueKey {
-      origin: self.self_id,
-      seq,
-    };
-    let value = Proposal {
-      priority: 0,
-      key,
-      payload,
-    };
-    let proposer = SlotProposer::new(&self.member_li, role, value, &mut self.rng);
-    self.proposer_map.insert(slot, proposer);
-    self.live_proposals.insert(key, Some(slot));
-    let mut buf = StepBuf::new(self.next_commit_slot);
-    buf.dur_rec.push(PersistRecord::Seq {
-      next_seq: self.next_seq,
-    });
-    self.drive_proposer_local(slot, &mut buf);
-    self.flush_step_buf(buf, out);
-    Ok(key)
-  }
-
-  fn drive_proposer_local(&mut self, slot: Slot, buf: &mut StepBuf) {
-    // Bound loop to guard against degenerate step progression.
-    for _ in 0..64 {
-      let Some((req_step, self_req)) = self
-        .proposer_map
-        .get(&slot)
-        .and_then(|p| p.request_for(self.self_id).map(|req| (p.step(), req)))
-      else {
-        break;
-      };
-      let reg = self.register_map.entry(slot).or_default();
-      let changed = reg.record(req_step, self_req);
-      let summary = reg.summary();
-      if changed {
-        buf.dur_rec.push(PersistRecord::Register {
-          slot,
-          register: reg.clone(),
-        });
-      }
-      let reply = Reply {
-        req_step,
-        step: summary.step,
-        first: summary.first,
-        prev_agg: summary.prev_agg,
-      };
-      let progress = match self.proposer_map.get_mut(&slot) {
-        Some(p) => p.on_reply(self.self_id, reply, &mut self.rng),
-        None => break,
-      };
-      match progress {
-        Progress::Waiting => {
-          if let Some(proposer) = self.proposer_map.get(&slot) {
-            self.emit_proposer_req(slot, proposer, &mut buf.gated_env);
-          }
-          break;
-        }
-        Progress::Advanced => {
-          continue;
-        }
-        Progress::Decided(chosen) => {
-          self.finish_decision(slot, chosen, true, buf);
-          break;
-        }
-      }
-    }
-  }
-
-  fn emit_proposer_req(&self, slot: Slot, proposer: &SlotProposer, env_out: &mut Vec<Envelope>) {
-    let step = proposer.step();
-    env_out.reserve(self.member_li.len());
-    for (peer, prop) in proposer.pending_req() {
-      if peer == self.self_id {
-        continue;
-      }
-      env_out.push(Envelope {
-        from: self.self_id,
-        to: peer,
-        msg: Msg::RecordReq {
-          slot,
-          step,
-          proposal: prop,
-        },
-      });
-    }
-  }
-
-  fn notify_preempted_if_lost(&mut self, slot: Slot, decided_key: ValueKey, pre_act: &mut Vec<Action>) {
-    if let Some(proposer) = self.proposer_map.remove(&slot) {
-      let own_key = proposer.own_key();
-      if own_key != decided_key && self.live_proposals.remove(&own_key).is_some() {
-        pre_act.push(Action::Dropped {
-          key: own_key,
-          slot: Some(slot),
-          reason: DropReason::Preempted,
-        });
-      }
-    }
-  }
-
-  fn finish_decision(
-    &mut self,
-    slot: Slot,
-    proposal: Proposal,
-    from_local_proposer: bool,
-    buf: &mut StepBuf,
-  ) {
-    let was_first_step = self
-      .proposer_map
-      .get(&slot)
-      .is_some_and(|p| p.step() == FIRST_STEP);
-    self.notify_preempted_if_lost(slot, proposal.key, &mut buf.pre_act);
-    self.register_map.remove(&slot);
-    if self.snap_through.is_some_and(|s| slot <= s) {
-      return;
-    }
-    self.note_known_slot(slot);
-    let is_new = !self.decided_map.contains_key(&slot);
-    if is_new {
-      if from_local_proposer && was_first_step && self.self_id == self.preferred_leader {
-        self.fast_path_count = self.fast_path_count.saturating_add(1);
-      }
-      self.decided_map.insert(slot, proposal.clone());
-      buf.dur_rec.push(PersistRecord::Decided {
-        slot,
-        proposal: proposal.clone(),
-      });
-      if from_local_proposer {
-        buf.gated_env.reserve(self.member_li.len());
-        for &peer in &self.member_li {
-          if peer == self.self_id {
-            continue;
-          }
-          buf.gated_env.push(Envelope {
-            from: self.self_id,
-            to: peer,
-            msg: Msg::Decided {
-              slot,
-              proposal: proposal.clone(),
-            },
-          });
-        }
-      }
-    }
-    self.drain_commit(buf);
-  }
-
-  fn drain_commit(&mut self, buf: &mut StepBuf) {
-    let before = self.next_commit_slot;
-    while let Some(prop) = self.decided_map.get(&Slot(self.next_commit_slot)) {
-      let slot = Slot(self.next_commit_slot);
-      self.next_commit_slot = self.next_commit_slot.saturating_add(1);
-      buf
-        .pending_commits
-        .push((slot, prop.key, prop.payload.clone()));
-    }
-    if self.next_commit_slot > before {
-      buf.scheduled_next_commit = self.next_commit_slot;
-      buf.dur_rec.push(PersistRecord::CommitFrontier {
-        next_commit_slot: self.next_commit_slot,
-      });
-    }
-  }
-
-  fn on_env(&mut self, env: Envelope, out: &mut Vec<Action>) {
-    if !self.member_set.contains(&env.from) || env.to != self.self_id {
-      return;
-    }
-    match env.msg {
-      Msg::RecordReq {
-        slot,
-        step,
-        proposal,
-      } => self.on_record_req(env.from, slot, step, proposal, out),
-      Msg::RecordReply {
-        slot,
-        req_step,
-        summary,
-      } => {
-        let reply = Reply {
-          req_step,
-          step: summary.step,
-          first: summary.first,
-          prev_agg: summary.prev_agg,
-        };
-        self.on_record_reply(env.from, slot, reply, out);
-      }
-      Msg::Decided { slot, proposal } => {
-        let mut buf = StepBuf::new(self.next_commit_slot);
-        self.finish_decision(slot, proposal, false, &mut buf);
-        self.flush_step_buf(buf, out);
-      }
-      Msg::CatchUpReq { from_slot } => self.on_catch_up_req(env.from, from_slot, out),
-      Msg::CatchUpReply {
-        entry_li,
-        snap_slot,
-      } => self.on_catch_up_reply(env.from, entry_li, snap_slot, out),
-      Msg::Heartbeat {
-        sender,
-        committed_slot,
-      } => {
-        if sender == env.from
-          && let Some(peer_slot) = committed_slot
-          && peer_slot.0 >= self.next_commit_slot
-        {
-          out.push(Action::Send(Envelope {
-            from: self.self_id,
-            to: env.from,
-            msg: Msg::CatchUpReq {
-              from_slot: Slot(self.next_commit_slot),
-            },
-          }));
-        }
-      }
-    }
-  }
-
-  fn on_record_req(
-    &mut self,
-    from: NodeId,
-    slot: Slot,
-    step: Step,
-    proposal: Proposal,
-    out: &mut Vec<Action>,
-  ) {
-    if let Some(decided) = self.decided_map.get(&slot) {
-      let reply_env = Envelope {
-        from: self.self_id,
-        to: from,
-        msg: Msg::Decided {
-          slot,
-          proposal: decided.clone(),
-        },
-      };
-      if self.unpersisted_slots.contains_key(&slot) {
-        self.emit_persist(PersistMode::Append, Vec::new(), vec![reply_env], Vec::new(), out);
-      } else {
-        out.push(Action::Send(reply_env));
-      }
-      return;
-    }
-    if self.snap_through.is_some_and(|s| slot <= s) {
-      out.push(Action::Send(Envelope {
-        from: self.self_id,
-        to: from,
-        msg: Msg::CatchUpReply {
-          entry_li: Vec::new(),
-          snap_slot: self.snap_through,
-        },
-      }));
-      return;
-    }
-    if step > MAX_STEP || proposal.payload.len() > self.max_payload_byte {
-      return;
-    }
-    let reg = self.register_map.entry(slot).or_default();
-    let changed = reg.record(step, proposal);
-    let summary = reg.summary();
-    let reply_env = Envelope {
-      from: self.self_id,
-      to: from,
-      msg: Msg::RecordReply {
-        slot,
-        req_step: step,
-        summary,
-      },
-    };
-    if changed {
-      let record = PersistRecord::Register {
-        slot,
-        register: reg.clone(),
-      };
-      self.emit_persist(
-        PersistMode::Append,
-        vec![record],
-        vec![reply_env],
-        Vec::new(),
-        out,
-      );
-    } else if self.unpersisted_slots.contains_key(&slot) {
-      self.emit_persist(PersistMode::Append, Vec::new(), vec![reply_env], Vec::new(), out);
-    } else {
-      out.push(Action::Send(reply_env));
-    }
-  }
-
-  fn on_record_reply(&mut self, from: NodeId, slot: Slot, reply: Reply, out: &mut Vec<Action>) {
-    let progress = match self.proposer_map.get_mut(&slot) {
-      Some(p) => p.on_reply(from, reply, &mut self.rng),
-      None => return,
-    };
-    let mut buf = StepBuf::new(self.next_commit_slot);
-    match progress {
-      Progress::Waiting => {}
-      Progress::Advanced => {
-        self.drive_proposer_local(slot, &mut buf);
-      }
-      Progress::Decided(chosen) => {
-        self.finish_decision(slot, chosen, true, &mut buf);
-      }
-    }
-    self.flush_step_buf(buf, out);
-  }
-
-  fn on_catch_up_req(&self, from: NodeId, from_slot: Slot, out: &mut Vec<Action>) {
-    if self.snap_through.is_some_and(|s| from_slot <= s) {
-      out.push(Action::Send(Envelope {
-        from: self.self_id,
-        to: from,
-        msg: Msg::CatchUpReply {
-          entry_li: Vec::new(),
-          snap_slot: self.snap_through,
-        },
-      }));
-      return;
-    }
-    let entry_li: Vec<(Slot, Proposal)> = self
-      .decided_map
-      .range(from_slot..)
-      .map(|(&s, p)| (s, p.clone()))
-      .collect();
-    if entry_li.is_empty() {
-      return;
-    }
-    out.push(Action::Send(Envelope {
-      from: self.self_id,
-      to: from,
-      msg: Msg::CatchUpReply {
-        entry_li,
-        snap_slot: None,
-      },
-    }));
-  }
-
-  fn on_catch_up_reply(
-    &mut self,
-    from: NodeId,
-    entry_li: Vec<(Slot, Proposal)>,
-    snap_slot: Option<Slot>,
-    out: &mut Vec<Action>,
-  ) {
-    if let Some(through) = snap_slot
-      && through.0 >= self.next_commit_slot
-    {
-      out.push(Action::NeedSnapshot {
-        peer: from,
-        through,
-      });
-      return;
-    }
-    let mut buf = StepBuf::new(self.next_commit_slot);
-    for (slot, prop) in entry_li {
-      if self.snap_through.is_some_and(|s| slot <= s) {
-        continue;
-      }
-      self.note_known_slot(slot);
-      self.notify_preempted_if_lost(slot, prop.key, &mut buf.pre_act);
-      self.register_map.remove(&slot);
-      if let BTreeEntry::Vacant(e) = self.decided_map.entry(slot) {
-        e.insert(prop.clone());
-        buf.dur_rec.push(PersistRecord::Decided {
-          slot,
-          proposal: prop,
-        });
-      }
-    }
-    self.drain_commit(&mut buf);
-    self.flush_step_buf(buf, out);
-  }
-
-  fn heartbeat_committed_slot(&self) -> Option<Slot> {
-    let durable = self.committed_slot()?;
-    let min_unpersisted = self.unpersisted_slots.keys().min().copied();
-    match min_unpersisted {
-      Some(u) if u <= durable => u.0.checked_sub(1).map(Slot),
-      _ => Some(durable),
-    }
-  }
-
-  fn on_tick(&mut self, out: &mut Vec<Action>) {
-    self.tick_now = self.tick_now.saturating_add(1);
-    if self.tick_now.is_multiple_of(self.retransmit_tick) {
-      let mut env_li = Vec::new();
-      for (&slot, proposer) in &self.proposer_map {
-        if self.unpersisted_slots.contains_key(&slot) {
-          continue;
-        }
-        self.emit_proposer_req(slot, proposer, &mut env_li);
-      }
-      for env in env_li {
-        out.push(Action::Send(env));
-      }
-    }
-    if self.tick_now.is_multiple_of(self.heartbeat_tick)
-      && let Some(committed) = self.heartbeat_committed_slot()
-    {
-      out.reserve(self.member_li.len());
-      for &peer in &self.member_li {
-        if peer == self.self_id {
-          continue;
-        }
-        out.push(Action::Send(Envelope {
-          from: self.self_id,
-          to: peer,
-          msg: Msg::Heartbeat {
-            sender: self.self_id,
-            committed_slot: Some(committed),
-          },
-        }));
-      }
-    }
-  }
-
-  fn on_install_snapshot(&mut self, snap: Snapshot, out: &mut Vec<Action>) -> ConsensusResult<()> {
-    if !snap.verify() {
-      return Err(ConsensusErr::CorruptSnapshot);
-    }
-    let min_local = self
-      .next_commit_slot
-      .max(self.pending_snap_through.map_or(0, |s| s.0.saturating_add(1)));
-    if snap.through_slot.0 < min_local {
-      return Err(ConsensusErr::StaleSnapshot {
-        snap_slot: snap.through_slot,
-        local_slot: Slot(min_local),
-      });
-    }
-    let target_through = snap.through_slot;
-    let target_next = self.next_commit_slot.max(target_through.0.saturating_add(1));
-    self.pending_snap_through = Some(target_through);
-    let records = self.export_checkpoint_at(Some(snap.clone()), Some(target_through), target_next);
-    self.emit_persist(
-      PersistMode::Replace,
-      records,
-      Vec::new(),
-      vec![PersistEffect::InstallSnapshot(snap)],
-      out,
-    );
-    Ok(())
-  }
-
-  pub(super) fn prune_through(&mut self, through: Slot, emit_dropped: bool, out: &mut Vec<Action>) {
+  fn prune_through(&mut self, through: Slot, emit_dropped: bool, out: &mut Vec<Action>) {
     if let Some(next_slot) = through.0.checked_add(1) {
       self.decided_map = self.decided_map.split_off(&Slot(next_slot));
     } else {
       self.decided_map.clear();
     }
     self.register_map.retain(|&s, _| s > through);
+    self.prune_cfg_history_through(through);
     let mut dropped_keys = Vec::new();
     self.proposer_map.retain(|&s, p| {
       if s <= through {

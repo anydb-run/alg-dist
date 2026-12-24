@@ -47,9 +47,29 @@ pub enum ConsensusErr {
   /// Snapshot CRC32 checksum verification failed.
   #[error("snapshot checksum verification failed")]
   CorruptSnapshot,
+  /// Checkpoint metadata snapshot frontier disagrees with embedded snapshot record.
+  #[error("checkpoint meta snap_through {meta_through:?} mismatches snapshot {snap_through:?}")]
+  SnapshotMetaMismatch {
+    /// Snapshot frontier recorded in checkpoint metadata.
+    meta_through: Option<Slot>,
+    /// Snapshot frontier recorded in snapshot payload.
+    snap_through: Option<Slot>,
+  },
   /// Persisted witness member set does not match the configured member list.
   #[error("persisted witness member set does not match configuration")]
   MemberMismatch,
+  /// Local replica is not a voting member in the active configuration.
+  #[error("node {0} is not a voting witness member")]
+  NotVoter(NodeId),
+  /// Another witness membership reconfiguration is currently in progress.
+  #[error("witness reconfiguration already in progress")]
+  ReconfigInProgress,
+  /// Candidate member has not caught up to the required committed frontier.
+  #[error("candidate {0} has not caught up to required frontier")]
+  CatchupIncomplete(NodeId),
+  /// Requested membership reconfiguration is invalid for the current phase.
+  #[error("invalid witness reconfiguration: {0}")]
+  InvalidReconfig(&'static str),
 }
 
 /// Result alias for consensus engine operations.

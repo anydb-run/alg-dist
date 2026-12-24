@@ -16,6 +16,8 @@ pub enum Msg {
     slot: Slot,
     /// Proposer step.
     step: Step,
+    /// Voter configuration epoch governing `slot`.
+    cfg_epoch: u64,
     /// Proposed value with per-peer priority.
     proposal: Proposal,
   },
@@ -25,6 +27,8 @@ pub enum Msg {
     slot: Slot,
     /// Request step this reply answers.
     req_step: Step,
+    /// Voter configuration epoch governing `slot`.
+    cfg_epoch: u64,
     /// Recorder summary after applying the request.
     summary: Summary,
   },

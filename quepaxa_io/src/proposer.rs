@@ -2,7 +2,10 @@
 
 use memento_hash::NodeId;
 
-use crate::proposal::{FIRST_STEP, LEADER_PRIORITY, MAX_STEP, PriorityRng, Proposal, Step, ValueKey};
+use crate::{
+  config::union_sorted,
+  proposal::{FIRST_STEP, LEADER_PRIORITY, MAX_STEP, PriorityRng, Proposal, Step, ValueKey},
+};
 
 const INLINE_PEER_CAP: usize = 15;
 
@@ -30,6 +33,37 @@ pub enum Progress {
   Decided(Proposal),
 }
 
+/// Quorum rule governing a single [`SlotProposer`] instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuorumSpec {
+  /// Standard single-set majority quorum over sorted unique `peer_li`.
+  Single(Vec<NodeId>),
+  /// Intersecting dual-majority quorum over `old_li` and `new_li`.
+  Joint {
+    /// Outgoing voter set (sorted, deduplicated).
+    old_li: Vec<NodeId>,
+    /// Incoming voter set (sorted, deduplicated).
+    new_li: Vec<NodeId>,
+  },
+}
+
+impl From<&[NodeId]> for QuorumSpec {
+  fn from(src: &[NodeId]) -> Self {
+    Self::Single(src.to_vec())
+  }
+}
+
+impl From<&Vec<NodeId>> for QuorumSpec {
+  fn from(src: &Vec<NodeId>) -> Self {
+    Self::Single(src.clone())
+  }
+}
+
+impl From<Vec<NodeId>> for QuorumSpec {
+  fn from(src: Vec<NodeId>) -> Self {
+    Self::Single(src)
+  }
+}
 /// Whether a proposer may use [`LEADER_PRIORITY`] at [`FIRST_STEP`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProposerRole {
@@ -156,6 +190,37 @@ impl ReplyMask {
       }
     }
   }
+  #[inline]
+  fn count_masked(&self, group_mask: u64, group_vec: &[bool]) -> usize {
+    match self {
+      Self::Bits(mask) => (*mask & group_mask).count_ones() as usize,
+      Self::Vec(vec) => vec
+        .iter()
+        .zip(group_vec.iter())
+        .filter(|(replied, in_grp)| **replied && **in_grp)
+        .count(),
+    }
+  }
+}
+
+fn build_group_mask(all_peers: &[NodeId], group: &[NodeId]) -> (u64, Vec<bool>) {
+  let mut mask = 0u64;
+  let mut vec = if all_peers.len() > 64 {
+    vec![false; all_peers.len()]
+  } else {
+    Vec::new()
+  };
+  for (idx, id) in all_peers.iter().enumerate() {
+    if group.contains(id) {
+      if idx < 64 {
+        mask |= 1u64 << idx;
+      }
+      if let Some(slot) = vec.get_mut(idx) {
+        *slot = true;
+      }
+    }
+  }
+  (mask, vec)
 }
 
 /// Stateless-on-disk proposer driving one log slot to a decision.
@@ -164,7 +229,13 @@ pub struct SlotProposer {
   peer_buf: PeerBuf,
   priority_buf: PriorityBuf,
   randomized: bool,
-  quorum: usize,
+  cfg_epoch: u64,
+  old_mask: u64,
+  old_vec: Vec<bool>,
+  old_quorum: usize,
+  new_mask: u64,
+  new_vec: Vec<bool>,
+  new_quorum: usize,
   role: ProposerRole,
   step: Step,
   own_key: ValueKey,
@@ -178,26 +249,58 @@ pub struct SlotProposer {
 }
 
 impl SlotProposer {
-  /// Creates a proposer at round 1, phase 0 for `peer_li` (sorted, deduplicated).
+  /// Creates a proposer at round 1, phase 0 for `spec`.
   pub fn new(
-    peer_li: impl AsRef<[NodeId]>,
+    spec: impl Into<QuorumSpec>,
     role: ProposerRole,
     value: Proposal,
     rng: &mut PriorityRng,
   ) -> Self {
-    let slice = peer_li.as_ref();
-    let n = slice.len();
-    let quorum = n / 2 + 1;
+    Self::new_with_epoch(spec, 0, role, value, rng)
+  }
+
+  /// Creates a proposer tagged with `cfg_epoch` at round 1, phase 0.
+  pub fn new_with_epoch(
+    spec: impl Into<QuorumSpec>,
+    cfg_epoch: u64,
+    role: ProposerRole,
+    value: Proposal,
+    rng: &mut PriorityRng,
+  ) -> Self {
+    let spec = spec.into();
+    let (all_peers, old_quorum, new_quorum, old_mask, old_vec, new_mask, new_vec) = match &spec {
+      QuorumSpec::Single(peer_li) => {
+        let q = peer_li.len() / 2 + 1;
+        let (om, ov) = build_group_mask(peer_li, peer_li);
+        (peer_li.clone(), q, 0, om, ov, 0, Vec::new())
+      }
+      QuorumSpec::Joint { old_li, new_li } => {
+        let mut all = union_sorted(old_li, new_li);
+        all.sort_unstable();
+        let oq = old_li.len() / 2 + 1;
+        let nq = new_li.len() / 2 + 1;
+        let (om, ov) = build_group_mask(&all, old_li);
+        let (nm, nv) = build_group_mask(&all, new_li);
+        (all, oq, nq, om, ov, nm, nv)
+      }
+    };
+    let n = all_peers.len();
     let own_key = value.key;
     let working = Proposal {
       priority: LEADER_PRIORITY,
       ..value
     };
     let mut proposer = Self {
-      peer_buf: PeerBuf::from_slice(slice),
+      peer_buf: PeerBuf::from_slice(&all_peers),
       priority_buf: PriorityBuf::new(n),
       randomized: false,
-      quorum,
+      cfg_epoch,
+      old_mask,
+      old_vec,
+      old_quorum,
+      new_mask,
+      new_vec,
+      new_quorum,
       role,
       step: FIRST_STEP,
       own_key,
@@ -211,6 +314,30 @@ impl SlotProposer {
     };
     proposer.prepare(rng);
     proposer
+  }
+
+  /// Returns the voter configuration epoch governing this proposer.
+  #[inline]
+  pub const fn cfg_epoch(&self) -> u64 {
+    self.cfg_epoch
+  }
+
+  /// Returns `true` when the working proposal encodes a consensus reconfiguration command.
+  #[inline]
+  pub(crate) fn is_config_proposal(&self) -> bool {
+    crate::config::ConfigCmd::is_config_payload(&self.working.payload)
+  }
+
+  #[inline]
+  fn quorum_satisfied(&self) -> bool {
+    let old_ok = self.reply_mask.count_masked(self.old_mask, &self.old_vec) >= self.old_quorum;
+    if !old_ok {
+      return false;
+    }
+    if self.new_quorum == 0 {
+      return true;
+    }
+    self.reply_mask.count_masked(self.new_mask, &self.new_vec) >= self.new_quorum
   }
 
   /// Returns the proposer's current step.
@@ -346,7 +473,7 @@ impl SlotProposer {
       self.update_best_agg(reply.prev_agg);
     }
     self.reply_count += 1;
-    if self.reply_count < self.quorum {
+    if !self.quorum_satisfied() {
       return Progress::Waiting;
     }
     match phase {
