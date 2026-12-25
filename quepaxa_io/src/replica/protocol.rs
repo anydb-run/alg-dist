@@ -203,9 +203,7 @@ impl Replica {
             if decided_is_config {
               self.reconfig_state = None;
             } else {
-              reconf.stage = ReconfigStage::JointInFlight {
-                slot: self.committed_cfg.effective_slot,
-              };
+              reconf.stage = ReconfigStage::JointCommitted;
             }
           }
           _ => {}
@@ -354,6 +352,9 @@ impl Replica {
         let mut buf = StepBuf::new(self.next_commit_slot);
         self.finish_decision(slot, proposal, false, &mut buf);
         self.flush_step_buf(buf, out);
+        if self.fenced {
+          return;
+        }
         self.abort_blocked_reconfig_proposals(out);
       }
       Msg::CatchUpReq { from_slot } => {
@@ -609,22 +610,13 @@ impl Replica {
       && !is_cfg_prop
       && reply.step == cur_step
       && !suppressed_cfg
-      && self.has_slot_above(slot)
       && let Some(hi) = self.lowest_higher_active_slot(slot)
       && self
         .proposer_map
         .get_mut(&slot)
         .is_some_and(|p| p.mark_higher_hint_sent(from))
     {
-      out.push(Action::Send(Envelope {
-        from: self.self_id,
-        to: from,
-        msg: Msg::HigherSlotReject {
-          rejected_slot: slot,
-          higher_slot: hi,
-          cfg_epoch: req_cfg_epoch,
-        },
-      }));
+      self.push_higher_slot_reject(from, slot, hi, req_cfg_epoch, out);
       return;
     }
     let Some(proposer) = self.proposer_map.get_mut(&slot) else {
@@ -762,6 +754,9 @@ impl Replica {
       }
     }
     self.drive_stalled_gaps(out);
+    if self.fenced {
+      return;
+    }
     if self.tick_now.is_multiple_of(self.heartbeat_tick) {
       let committed = self.heartbeat_committed_slot();
       if committed.is_some()

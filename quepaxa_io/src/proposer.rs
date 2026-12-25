@@ -260,13 +260,7 @@ impl SlotProposer {
   #[inline]
   fn cmp_first_cand(&self, cand: &Proposal, cur: &Proposal) -> Ordering {
     if self.step == FIRST_STEP && self.cfg_filter != CfgFilter::None {
-      let cur_noop = ConfigCmd::is_noop_payload(&cur.payload);
-      let new_noop = ConfigCmd::is_noop_payload(&cand.payload);
-      match (cur_noop, new_noop) {
-        (true, false) => return Ordering::Greater,
-        (false, true) => return Ordering::Less,
-        _ => {}
-      }
+      return cmp_prefer_non_noop(cand, cur);
     }
     cand.cmp(cur)
   }
@@ -419,17 +413,10 @@ impl SlotProposer {
     let Some(prop) = cand else {
       return;
     };
-    if self.step == FIRST_STEP && !ConfigCmd::is_config_payload(&prop.payload) {
+    if self.is_gap && self.step == FIRST_STEP && !ConfigCmd::is_config_payload(&prop.payload) {
       let replace_nc = match &self.best_non_cfg_first {
         None => true,
-        Some(cur) => match (
-          ConfigCmd::is_noop_payload(&cur.payload),
-          ConfigCmd::is_noop_payload(&prop.payload),
-        ) {
-          (true, false) => true,
-          (false, true) => false,
-          _ => prop > *cur,
-        },
+        Some(cur) => cmp_prefer_non_noop(&prop, cur) == Ordering::Greater,
       };
       if replace_nc {
         self.best_non_cfg_first = Some(prop.clone());
@@ -530,5 +517,16 @@ impl SlotProposer {
       Some(next) => self.advance(next, rng),
       None => Progress::Waiting,
     }
+  }
+}
+
+#[inline]
+fn cmp_prefer_non_noop(cand: &Proposal, cur: &Proposal) -> Ordering {
+  let cur_noop = ConfigCmd::is_noop_payload(&cur.payload);
+  let new_noop = ConfigCmd::is_noop_payload(&cand.payload);
+  match (cur_noop, new_noop) {
+    (true, false) => Ordering::Greater,
+    (false, true) => Ordering::Less,
+    _ => cand.cmp(cur),
   }
 }

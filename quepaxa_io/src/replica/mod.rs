@@ -227,6 +227,7 @@ impl Replica {
       return Vec::new();
     }
     self.fenced = true;
+    self.reconfig_state = None;
     self.pending_persist.clear();
     self.unpersisted_slots.clear();
     self.pending_gap_slots.clear();

@@ -160,6 +160,7 @@ pub(super) struct RegisterEntry {
 pub(super) enum ReconfigStage {
   WaitingCatchup,
   JointInFlight { slot: Slot },
+  JointCommitted,
   FinalizeInFlight { slot: Slot },
 }
 

@@ -141,7 +141,7 @@ impl Replica {
         self.drive_gap_slot(slot, out);
       }
     }
-    if check_reconfig {
+    if check_reconfig && !self.fenced {
       let emitted_persists = out
         .iter()
         .filter(|act| matches!(act, Action::Persist { .. }))

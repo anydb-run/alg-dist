@@ -67,13 +67,16 @@ impl Replica {
   }
 
   pub(super) fn abort_blocked_reconfig_proposals(&mut self, out: &mut Vec<Action>) {
+    if self.fenced {
+      return;
+    }
     self.refresh_blocked_gap_filters();
     let Some(reconf) = self.reconfig_state.as_ref() else {
       return;
     };
     let blocked_slot = match reconf.stage {
       ReconfigStage::JointInFlight { slot } | ReconfigStage::FinalizeInFlight { slot } => slot,
-      ReconfigStage::WaitingCatchup => return,
+      ReconfigStage::WaitingCatchup | ReconfigStage::JointCommitted => return,
     };
     if blocked_slot.0 < self.next_commit_slot
       || self.snap_through.is_some_and(|s| blocked_slot <= s)
@@ -82,17 +85,28 @@ impl Replica {
     {
       return;
     }
-    if self
-      .proposer_map
-      .get(&blocked_slot)
-      .is_some_and(|p| p.step() > FIRST_STEP && p.is_config_proposal())
-    {
-      return;
+    let can_abort = match self.proposer_map.get(&blocked_slot) {
+      Some(p) => p.is_config_proposal() && p.step() == FIRST_STEP,
+      None => {
+        !self.aborted_cfg_slots.contains(&blocked_slot)
+          && self.register_map.get(&blocked_slot).is_some_and(|entry| {
+            entry.register.step == FIRST_STEP && entry.register.contains_config()
+          })
+      }
+    };
+    if can_abort {
+      self.abort_reconfig_at_slot(blocked_slot, out);
     }
-    self.abort_reconfig_at_slot(blocked_slot, out);
   }
 
   fn refresh_blocked_gap_filters(&mut self) {
+    if !self
+      .proposer_map
+      .values()
+      .any(|p| p.is_gap_proposer() && !p.is_config_proposal() && p.step() == FIRST_STEP)
+    {
+      return;
+    }
     let max_active = self.max_active_slot();
     let mut updates = Vec::new();
     for (&slot, proposer) in &self.proposer_map {
@@ -121,7 +135,6 @@ impl Replica {
       return;
     }
     self.proposer_map.remove(&blocked_slot);
-    let effective_slot = self.committed_cfg.effective_slot;
     if let Some(reconf) = &mut self.reconfig_state {
       match reconf.stage {
         ReconfigStage::JointInFlight { slot } if slot == blocked_slot => {
@@ -130,9 +143,7 @@ impl Replica {
         }
         ReconfigStage::FinalizeInFlight { slot } if slot == blocked_slot => {
           if reconf.auto_finalize {
-            reconf.stage = ReconfigStage::JointInFlight {
-              slot: effective_slot,
-            };
+            reconf.stage = ReconfigStage::JointCommitted;
             reconf.drain_deadline_tick = None;
           } else {
             self.reconfig_state = None;
@@ -194,6 +205,25 @@ impl Replica {
     self.abort_reconfig_at_slot(rejected_slot, out);
   }
 
+  pub(super) fn push_higher_slot_reject(
+    &self,
+    to: NodeId,
+    rejected_slot: Slot,
+    higher_slot: Slot,
+    cfg_epoch: u64,
+    out: &mut Vec<Action>,
+  ) {
+    out.push(Action::Send(Envelope {
+      from: self.self_id,
+      to,
+      msg: Msg::HigherSlotReject {
+        rejected_slot,
+        higher_slot,
+        cfg_epoch,
+      },
+    }));
+  }
+
   pub(super) fn send_higher_slot_hint(
     &self,
     from: NodeId,
@@ -204,15 +234,7 @@ impl Replica {
     if self.has_decided_above(slot) {
       self.on_catch_up_req(from, Slot(slot.0.saturating_add(1)), out);
     } else if let Some(hi) = self.lowest_higher_active_slot(slot) {
-      out.push(Action::Send(Envelope {
-        from: self.self_id,
-        to: from,
-        msg: Msg::HigherSlotReject {
-          rejected_slot: slot,
-          higher_slot: hi,
-          cfg_epoch,
-        },
-      }));
+      self.push_higher_slot_reject(from, slot, hi, cfg_epoch, out);
     }
   }
 

@@ -1,5 +1,5 @@
 use core::{
-  cell::Cell,
+  cell::{Cell, RefCell},
   future::Future,
   pin::{Pin, pin},
   task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
@@ -227,5 +227,135 @@ fn drain_gate_wait_draining_wakes_on_begin_drain_without_polling() -> Void {
     poll_with(reopened.as_mut(), &waker2),
     Poll::Ready(())
   ));
+  OK
+}
+
+struct ReentrantWakeState {
+  gate: DrainGate,
+  wake_cnt: Cell<usize>,
+  reentrant_pending: Cell<bool>,
+  next_fut: RefCell<Option<Pin<Box<dyn Future<Output = ()>>>>>,
+  next_waker: Waker,
+}
+
+fn make_reentrant_waker(state: Rc<ReentrantWakeState>) -> Waker {
+  fn clone_fn(ptr: *const ()) -> RawWaker {
+    // SAFETY: `ptr` came from `Rc::into_raw`.
+    let rc = unsafe { Rc::from_raw(ptr.cast::<ReentrantWakeState>()) };
+    let cloned = Rc::clone(&rc);
+    let _ = Rc::into_raw(rc);
+    RawWaker::new(Rc::into_raw(cloned).cast(), &VTABLE)
+  }
+  fn trigger(state: &ReentrantWakeState) {
+    state.wake_cnt.set(state.wake_cnt.get() + 1);
+    state.gate.cancel_drain();
+    let mut fut2 = Box::pin(state.gate.wait_draining());
+    let pending = fut2
+      .as_mut()
+      .poll(&mut Context::from_waker(&state.next_waker))
+      .is_pending();
+    state.reentrant_pending.set(pending);
+    *state.next_fut.borrow_mut() = Some(fut2);
+  }
+  fn wake_fn(ptr: *const ()) {
+    // SAFETY: `ptr` came from `Rc::into_raw` with an owned ref.
+    let rc = unsafe { Rc::from_raw(ptr.cast::<ReentrantWakeState>()) };
+    trigger(&rc);
+  }
+  fn wake_by_ref_fn(ptr: *const ()) {
+    // SAFETY: `ptr` points to a live `ReentrantWakeState`.
+    let state = unsafe { &*ptr.cast::<ReentrantWakeState>() };
+    trigger(state);
+  }
+  fn drop_fn(ptr: *const ()) {
+    // SAFETY: `ptr` came from `Rc::into_raw` with an owned ref.
+    unsafe {
+      drop(Rc::from_raw(ptr.cast::<ReentrantWakeState>()));
+    }
+  }
+  static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_fn, wake_fn, wake_by_ref_fn, drop_fn);
+  let raw = RawWaker::new(Rc::into_raw(state).cast(), &VTABLE);
+  // SAFETY: `VTABLE` upholds all `RawWaker` ownership rules.
+  unsafe { Waker::from_raw(raw) }
+}
+
+#[test]
+fn drain_gate_reentrant_wake_does_not_borrow_panic() -> Void {
+  let gate = DrainGate::new();
+  let (next_waker, next_wake_cnt) = counting_waker();
+  let state = Rc::new(ReentrantWakeState {
+    gate: gate.clone(),
+    wake_cnt: Cell::new(0),
+    reentrant_pending: Cell::new(false),
+    next_fut: RefCell::new(None),
+    next_waker,
+  });
+  let waker = make_reentrant_waker(Rc::clone(&state));
+  let mut fut1 = pin!(gate.wait_draining());
+  assert!(poll_with(fut1.as_mut(), &waker).is_pending());
+
+  // Inside `wake()`, `cancel_drain()` + polling a new `wait_draining()` must not panic.
+  gate.begin_drain();
+  assert_eq!(state.wake_cnt.get(), 1);
+  assert!(state.reentrant_pending.get());
+  assert!(!gate.is_draining());
+  assert_eq!(next_wake_cnt.get(), 0);
+
+  // Next `begin_drain()` wakes the reentrantly registered waiter.
+  gate.begin_drain();
+  assert_eq!(next_wake_cnt.get(), 1);
+  let mut fut2 = state
+    .next_fut
+    .borrow_mut()
+    .take()
+    .expect("reentrant future must be stored");
+  let (poll_waker, _) = counting_waker();
+  assert!(matches!(
+    fut2.as_mut().poll(&mut Context::from_waker(&poll_waker)),
+    Poll::Ready(())
+  ));
+  OK
+}
+
+#[test]
+fn drain_gate_drop_releases_canceled_wakers_without_unbounded_growth() -> Void {
+  let gate = DrainGate::new();
+  let guard = gate.enter().expect("open gate");
+  let mut wait_cnts = Vec::with_capacity(1000);
+  let mut drain_cnts = Vec::with_capacity(1000);
+
+  for _ in 0..1000 {
+    let (w1, c1) = counting_waker();
+    {
+      let mut fut_draining = pin!(gate.wait_draining());
+      assert!(poll_with(fut_draining.as_mut(), &w1).is_pending());
+      assert_eq!(Rc::strong_count(&c1), 3);
+    }
+    drop(w1);
+    // Dropping the future must immediately release `gate`'s cloned waker.
+    assert_eq!(Rc::strong_count(&c1), 1);
+    wait_cnts.push(c1);
+
+    let (w2, c2) = counting_waker();
+    {
+      let mut fut_drained = pin!(gate.drained());
+      assert!(poll_with(fut_drained.as_mut(), &w2).is_pending());
+      assert_eq!(Rc::strong_count(&c2), 3);
+    }
+    drop(w2);
+    assert_eq!(Rc::strong_count(&c2), 1);
+    drain_cnts.push(c2);
+    gate.cancel_drain();
+  }
+
+  // Triggering both wake paths wakes zero canceled futures.
+  gate.begin_drain();
+  drop(guard);
+  for c in wait_cnts {
+    assert_eq!(c.get(), 0);
+  }
+  for c in drain_cnts {
+    assert_eq!(c.get(), 0);
+  }
   OK
 }

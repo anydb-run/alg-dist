@@ -194,9 +194,7 @@ impl Replica {
       target_li: new_li.clone(),
       candidate_li: Vec::new(),
       auto_finalize: false,
-      stage: ReconfigStage::JointInFlight {
-        slot: self.committed_cfg.effective_slot,
-      },
+      stage: ReconfigStage::JointCommitted,
       drain_deadline_tick: None,
     });
     let mut out = Vec::new();
@@ -359,6 +357,9 @@ impl Replica {
   }
 
   pub(super) fn try_drive_reconfig(&mut self, out: &mut Vec<Action>) {
+    if self.fenced {
+      return;
+    }
     let Some(reconf) = self.reconfig_state.clone() else {
       return;
     };
@@ -391,7 +392,8 @@ impl Replica {
           st.stage = ReconfigStage::JointInFlight { slot };
         }
       }
-      ReconfigStage::JointInFlight { .. } => {
+      ReconfigStage::JointInFlight { .. } => {}
+      ReconfigStage::JointCommitted => {
         if !reconf.auto_finalize {
           return;
         }
@@ -480,14 +482,22 @@ impl Replica {
       return;
     }
 
-    if let Some(reconf) = &self.reconfig_state {
+    if let Some(reconf) = &mut self.reconfig_state {
       let clear = match (&reconf.stage, &self.committed_cfg.phase) {
         (_, VoterPhase::Single { .. })
         | (ReconfigStage::WaitingCatchup, VoterPhase::Joint { .. }) => true,
-        (ReconfigStage::JointInFlight { .. }, VoterPhase::Joint { new_li, .. }) => {
-          *new_li != reconf.target_li
+        (
+          ReconfigStage::JointInFlight { .. } | ReconfigStage::JointCommitted,
+          VoterPhase::Joint { new_li, .. },
+        ) => {
+          if *new_li == reconf.target_li {
+            reconf.stage = ReconfigStage::JointCommitted;
+            false
+          } else {
+            true
+          }
         }
-        _ => false,
+        (ReconfigStage::FinalizeInFlight { .. }, VoterPhase::Joint { .. }) => false,
       };
       if clear {
         self.reconfig_state = None;
