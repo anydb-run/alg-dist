@@ -28,5 +28,5 @@ pub enum Error {
   UnsupportedPlatform,
 }
 
-/// Convenience result alias using [`Error`].
+/// Convenience result alias using [`enum@Error`].
 pub type Result<T> = result::Result<T, Error>;
