@@ -10,9 +10,8 @@ use crate::{
   config::ConfigCmd,
   durable::PersistRecord,
   msg::{Envelope, Msg},
-  proposal::{FIRST_STEP, Proposal, Slot, Step, ValueKey},
-  proposer::{ProposerRole, SlotProposer},
-  register::Register,
+  proposal::{FIRST_STEP, Proposal, Slot, ValueKey},
+  proposer::{CfgFilter, ProposerRole, SlotProposer},
 };
 
 impl Replica {
@@ -68,6 +67,7 @@ impl Replica {
   }
 
   pub(super) fn abort_blocked_reconfig_proposals(&mut self, out: &mut Vec<Action>) {
+    self.refresh_blocked_gap_filters();
     let Some(reconf) = self.reconfig_state.as_ref() else {
       return;
     };
@@ -78,14 +78,35 @@ impl Replica {
     if self.decided_map.contains_key(&blocked_slot) || !self.has_slot_above(blocked_slot) {
       return;
     }
+    if self
+      .proposer_map
+      .get(&blocked_slot)
+      .is_some_and(|p| p.step() > FIRST_STEP && p.is_config_proposal())
+    {
+      return;
+    }
     self.abort_reconfig_at_slot(blocked_slot, out);
   }
 
+  fn refresh_blocked_gap_filters(&mut self) {
+    let mut updates = Vec::new();
+    for (&slot, proposer) in &self.proposer_map {
+      if !proposer.is_config_proposal() && proposer.step() == FIRST_STEP {
+        let filter = self.gap_cfg_filter(slot);
+        if filter != CfgFilter::None {
+          updates.push((slot, filter));
+        }
+      }
+    }
+    for (slot, filter) in updates {
+      if let Some(proposer) = self.proposer_map.get_mut(&slot) {
+        proposer.set_cfg_filter(filter);
+      }
+    }
+  }
+
   pub(super) fn abort_reconfig_at_slot(&mut self, blocked_slot: Slot, out: &mut Vec<Action>) {
-    let cur_step = self
-      .proposer_map
-      .remove(&blocked_slot)
-      .map_or(FIRST_STEP, |p| p.step());
+    self.proposer_map.remove(&blocked_slot);
     let effective_slot = self.committed_cfg.effective_slot;
     if let Some(reconf) = &mut self.reconfig_state {
       match reconf.stage {
@@ -106,12 +127,8 @@ impl Replica {
         _ => {}
       }
     }
-    let bump_step = self
-      .register_map
-      .get(&blocked_slot)
-      .filter(|e| has_active_config_in_step(&e.register))
-      .map(|e| next_phase0_step(e.register.step.max(cur_step)));
-    self.drive_gap_slot_from_step(blocked_slot, bump_step, out);
+    self.aborted_cfg_slots.insert(blocked_slot);
+    self.drive_gap_slot(blocked_slot, out);
   }
 
   pub(super) fn on_higher_slot_reject(
@@ -132,12 +149,21 @@ impl Replica {
     if !slot_cfg.is_voter(from) || cfg_epoch != slot_cfg.cfg_epoch {
       return;
     }
-    let Some(proposer) = self.proposer_map.get(&rejected_slot) else {
+    let active_step = self
+      .proposer_map
+      .get(&rejected_slot)
+      .filter(|p| p.cfg_epoch() == cfg_epoch && p.is_config_proposal())
+      .map(SlotProposer::step)
+      .or_else(|| {
+        self
+          .register_map
+          .get(&rejected_slot)
+          .filter(|e| e.cfg_epoch == cfg_epoch && e.register.contains_config())
+          .map(|e| e.register.step)
+      });
+    let Some(step) = active_step else {
       return;
     };
-    if proposer.cfg_epoch() != cfg_epoch || !proposer.is_config_proposal() {
-      return;
-    }
     if higher_slot.0 < self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP) {
       self.note_known_slot(higher_slot);
     }
@@ -150,7 +176,9 @@ impl Replica {
         },
       }));
     }
-    self.abort_reconfig_at_slot(rejected_slot, out);
+    if step == FIRST_STEP {
+      self.abort_reconfig_at_slot(rejected_slot, out);
+    }
   }
 
   pub(super) fn send_higher_slot_hint(
@@ -175,48 +203,49 @@ impl Replica {
     }
   }
 
-  pub(super) fn drive_gap_slot(&mut self, slot: Slot, out: &mut Vec<Action>) {
-    self.drive_gap_slot_from_step(slot, None, out);
+  pub(super) fn gap_cfg_filter(&self, slot: Slot) -> CfgFilter {
+    if !self.has_slot_above(slot) && !self.aborted_cfg_slots.contains(&slot) {
+      return CfgFilter::None;
+    }
+    if self.config_at(slot).preferred_leader() == Some(self.self_id)
+      && !self.decided_map.contains_key(&slot)
+    {
+      CfgFilter::SuppressAll
+    } else {
+      CfgFilter::SuppressFollower
+    }
   }
 
-  pub(super) fn drive_gap_slot_from_step(
-    &mut self,
-    slot: Slot,
-    explicit_step: Option<Step>,
-    out: &mut Vec<Action>,
-  ) {
+  pub(super) fn drive_gap_slot(&mut self, slot: Slot, out: &mut Vec<Action>) {
     if self.fenced
       || !self.committed_cfg.is_voter(self.self_id)
       || slot.0 < self.next_commit_slot
       || self.snap_through.is_some_and(|s| slot <= s)
       || self.decided_map.contains_key(&slot)
       || self.proposer_map.contains_key(&slot)
-      || self.unpersisted_slots.contains_key(&slot)
       || self.uncommitted_config_slot_below(slot)
     {
       return;
     }
-    let start_step = explicit_step.unwrap_or_else(|| {
-      if self.has_decided_above(slot)
-        && let Some(entry) = self.register_map.get(&slot)
-        && has_active_config_in_step(&entry.register)
-      {
-        next_phase0_step(entry.register.step)
-      } else {
-        FIRST_STEP
-      }
+    if self.unpersisted_slots.contains_key(&slot) {
+      self.pending_gap_slots.insert(slot);
+      return;
+    }
+    self.pending_gap_slots.remove(&slot);
+    let existing_non_cfg = self.register_map.get(&slot).and_then(|e| {
+      let cands = [&e.register.agg, &e.register.first, &e.register.prev_agg];
+      cands
+        .into_iter()
+        .flatten()
+        .find(|p| !ConfigCmd::is_reserved_payload(&p.payload))
+        .or_else(|| {
+          cands
+            .into_iter()
+            .flatten()
+            .find(|p| !ConfigCmd::is_config_payload(&p.payload))
+        })
+        .cloned()
     });
-    let existing_non_cfg = if start_step == FIRST_STEP {
-      self.register_map.get(&slot).and_then(|e| {
-        [&e.register.agg, &e.register.first, &e.register.prev_agg]
-          .into_iter()
-          .flatten()
-          .find(|p| !ConfigCmd::is_config_payload(&p.payload))
-          .cloned()
-      })
-    } else {
-      None
-    };
     let mut buf = StepBuf::new(self.next_commit_slot);
     let value = if let Some(prop) = existing_non_cfg {
       Proposal {
@@ -239,14 +268,14 @@ impl Replica {
         payload: ConfigCmd::encode_noop(),
       }
     };
-    let proposer = match self.create_slot_proposer(slot, ProposerRole::Follower, value, start_step)
-    {
+    let mut proposer = match self.create_slot_proposer(slot, ProposerRole::Follower, value) {
       Ok(proposer) => proposer,
       Err(_) => {
         out.extend(self.fence());
         return;
       }
     };
+    proposer.set_cfg_filter(self.gap_cfg_filter(slot));
     self.proposer_map.insert(slot, proposer);
     self.gap_first_seen.remove(&slot);
     self.drive_proposer_local(slot, &mut buf);
@@ -265,10 +294,9 @@ impl Replica {
     {
       return;
     }
-    let max_k = self
-      .max_known_slot
-      .map_or(max_active.0, |k| k.max(max_active.0));
-    let upper = max_k.min(self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP));
+    let upper = max_active
+      .0
+      .min(self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP));
     let stall_ticks = self.retransmit_tick.saturating_mul(2);
     let mut to_drive = Vec::new();
     for raw in self.next_commit_slot..=upper {
@@ -293,20 +321,4 @@ impl Replica {
       self.drive_gap_slot(s, out);
     }
   }
-}
-
-pub(super) const fn next_phase0_step(step: Step) -> Step {
-  let next = (step / 4).saturating_add(1).saturating_mul(4);
-  if next < FIRST_STEP { FIRST_STEP } else { next }
-}
-
-fn has_active_config_in_step(reg: &Register) -> bool {
-  reg
-    .first
-    .as_ref()
-    .is_some_and(|p| ConfigCmd::is_config_payload(&p.payload))
-    || reg
-      .agg
-      .as_ref()
-      .is_some_and(|p| ConfigCmd::is_config_payload(&p.payload))
 }

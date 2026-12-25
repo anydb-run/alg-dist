@@ -21,10 +21,12 @@ impl Replica {
     let Some(pending) = self.pending_persist.remove(&id) else {
       return;
     };
+    let mut cleared_slots = Vec::new();
     for slot in pending.slots {
       if let Some(count) = self.unpersisted_slots.get_mut(&slot) {
         if *count <= 1 {
           self.unpersisted_slots.remove(&slot);
+          cleared_slots.push(slot);
         } else {
           *count -= 1;
         }
@@ -143,6 +145,11 @@ impl Replica {
         self.try_drive_reconfig(out);
       }
     }
+    for slot in cleared_slots {
+      if !self.fenced && self.pending_gap_slots.remove(&slot) {
+        self.drive_gap_slot(slot, out);
+      }
+    }
   }
 
   fn on_committed_config_applied(&mut self, effective_slot: Slot, out: &mut Vec<Action>) {
@@ -180,6 +187,12 @@ impl Replica {
     self
       .register_map
       .retain(|&s, entry| s < effective_slot || (is_voter && entry.cfg_epoch >= min_epoch));
+    self
+      .aborted_cfg_slots
+      .retain(|&s| s < effective_slot || self.register_map.contains_key(&s));
+    self
+      .pending_gap_slots
+      .retain(|&s| s < effective_slot || self.register_map.contains_key(&s));
   }
 
   pub(super) fn on_install_snapshot(

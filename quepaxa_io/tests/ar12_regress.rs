@@ -67,60 +67,60 @@ fn ar12_01_gap_fill_emits_skip_without_empty_commit_and_rejects_noop_propose() -
   let mut empty_commits = 0usize;
   let mut skip_slots = Vec::new();
   let mut app_commits = Vec::new();
-  let mut record_b_actions = |acts: &[Action]| {
-    for act in acts {
-      match act {
-        Action::Commit { slot, payload, .. } => {
-          if payload.is_empty() {
-            empty_commits += 1;
+  let mut drive_node_b = |sim: &mut ReconfigSim, mut queue_acts: Vec<Action>| -> Void {
+    while !queue_acts.is_empty() {
+      for act in &queue_acts {
+        match act {
+          Action::Commit { slot, payload, .. } => {
+            if payload.is_empty() {
+              empty_commits += 1;
+            }
+            app_commits.push((*slot, payload.clone()));
           }
-          app_commits.push((*slot, payload.clone()));
+          Action::Skip { slot } => skip_slots.push(*slot),
+          _ => {}
         }
-        Action::Skip { slot } => skip_slots.push(*slot),
-        _ => {}
       }
+      let mut next_batch = Vec::new();
+      let mut ack_li = Vec::new();
+      for act in queue_acts {
+        if let Action::Persist {
+          id,
+          mode,
+          records,
+          then,
+        } = act
+        {
+          let disk = sim.disk_map.entry(b).or_default();
+          match mode {
+            PersistMode::Append => disk.extend(records),
+            PersistMode::Replace => *disk = records,
+          }
+          sim.queue.extend(then);
+          ack_li.push(id);
+        } else if let Action::Send(env) = act {
+          sim.queue.push_back(env);
+        }
+      }
+      for pid in ack_li {
+        next_batch.extend(
+          sim
+            .replica_map
+            .get_mut(&b)
+            .unwrap()
+            .step(Input::Persisted(pid))?,
+        );
+      }
+      queue_acts = next_batch;
     }
+    OK
   };
   let ids = sim.node_li.clone();
   for _ in 0..10 {
     for &id in &ids {
       let acts = sim.replica_map.get_mut(&id).unwrap().step(Input::Tick)?;
       if id == b {
-        let mut queue_acts = acts;
-        while !queue_acts.is_empty() {
-          record_b_actions(&queue_acts);
-          let mut next_batch = Vec::new();
-          let mut ack_li = Vec::new();
-          for act in queue_acts {
-            if let Action::Persist {
-              id,
-              mode,
-              records,
-              then,
-            } = act
-            {
-              let disk = sim.disk_map.entry(b).or_default();
-              match mode {
-                PersistMode::Append => disk.extend(records),
-                PersistMode::Replace => *disk = records,
-              }
-              sim.queue.extend(then);
-              ack_li.push(id);
-            } else if let Action::Send(env) = act {
-              sim.queue.push_back(env);
-            }
-          }
-          for pid in ack_li {
-            next_batch.extend(
-              sim
-                .replica_map
-                .get_mut(&b)
-                .unwrap()
-                .step(Input::Persisted(pid))?,
-            );
-          }
-          queue_acts = next_batch;
-        }
+        drive_node_b(&mut sim, acts)?;
       } else {
         sim.apply_act(id, acts);
       }
@@ -136,41 +136,7 @@ fn ar12_01_gap_fill_emits_skip_without_empty_commit_and_rejects_noop_propose() -
         .unwrap()
         .step(Input::Msg(env))?;
       if to == b {
-        let mut queue_acts = acts;
-        while !queue_acts.is_empty() {
-          record_b_actions(&queue_acts);
-          let mut next_batch = Vec::new();
-          let mut ack_li = Vec::new();
-          for act in queue_acts {
-            if let Action::Persist {
-              id,
-              mode,
-              records,
-              then,
-            } = act
-            {
-              let disk = sim.disk_map.entry(b).or_default();
-              match mode {
-                PersistMode::Append => disk.extend(records),
-                PersistMode::Replace => *disk = records,
-              }
-              sim.queue.extend(then);
-              ack_li.push(id);
-            } else if let Action::Send(env) = act {
-              sim.queue.push_back(env);
-            }
-          }
-          for pid in ack_li {
-            next_batch.extend(
-              sim
-                .replica_map
-                .get_mut(&b)
-                .unwrap()
-                .step(Input::Persisted(pid))?,
-            );
-          }
-          queue_acts = next_batch;
-        }
+        drive_node_b(&mut sim, acts)?;
       } else {
         sim.apply_act(to, acts);
       }
@@ -648,7 +614,7 @@ fn ar12_02_five_node_uncommitted_higher_slot_breaks_deadlock_and_completes_recon
 }
 
 #[test]
-fn ar12_04_recover_rejects_contradictory_meta_voter_cfg_and_gap_scan_stops_at_config() -> Void {
+fn ar12_04_recover_rejects_contradictory_meta_voter_cfg() -> Void {
   let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
 
   // Snapshot(through=5, voter_cfg=epoch=0) contradicts Meta(voter_cfg=epoch=1, effective_slot=4).
@@ -677,6 +643,12 @@ fn ar12_04_recover_rejects_contradictory_meta_voter_cfg_and_gap_scan_stops_at_co
     Replica::recover(cfg_for(a, &[a, b, c]), &bad_records, 20).unwrap_err(),
     ConsensusErr::CorruptSnapshot
   );
+  OK
+}
+
+#[test]
+fn ar12_04_gap_scan_stops_at_uncommitted_config() -> Void {
+  let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
 
   // drive_stalled_gaps stops at uncommitted config slot without probing higher blocked slots.
   let mut rep = Replica::new(cfg_for(a, &[a, b, c]))?;

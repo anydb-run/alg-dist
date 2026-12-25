@@ -11,7 +11,7 @@ use crate::{
   durable::PersistRecord,
   error::{ConsensusErr, ConsensusResult},
   msg::{Envelope, Msg},
-  proposal::{FIRST_STEP, Proposal, Slot, Step, ValueKey},
+  proposal::{Proposal, Slot, ValueKey},
   proposer::{ProposerRole, QuorumSpec, SlotProposer},
 };
 
@@ -332,12 +332,11 @@ impl Replica {
     slot: Slot,
     role: ProposerRole,
     value: Proposal,
-    start_step: Step,
   ) -> ConsensusResult<SlotProposer> {
     let slot_cfg = self.config_at(slot);
     let cfg_epoch = slot_cfg.cfg_epoch;
     let spec = quorum_spec_for(slot_cfg);
-    SlotProposer::new_with_epoch_at_step(spec, cfg_epoch, start_step, role, value, &mut self.rng)
+    SlotProposer::new_with_epoch(spec, cfg_epoch, role, value, &mut self.rng)
   }
 
   pub(super) fn validate_incoming_config_cmd(&self, slot: Slot, cmd: &ConfigCmd) -> bool {
@@ -433,7 +432,7 @@ impl Replica {
       key,
       payload: cmd.encode(),
     };
-    let proposer = self.create_slot_proposer(slot, role, value, FIRST_STEP)?;
+    let proposer = self.create_slot_proposer(slot, role, value)?;
     self.proposer_map.insert(slot, proposer);
     let mut buf = StepBuf::new(self.next_commit_slot);
     buf.dur_rec.push(PersistRecord::Seq {

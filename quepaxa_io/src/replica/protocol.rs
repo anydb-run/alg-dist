@@ -4,7 +4,6 @@ use memento_hash::NodeId;
 
 use super::{
   Replica,
-  gap::next_phase0_step,
   types::{Action, MAX_PIPELINE_GAP, ReconfigStage, RegisterEntry, StepBuf},
 };
 use crate::{
@@ -54,7 +53,7 @@ impl Replica {
         max: self.max_payload_byte,
       });
     }
-    if ConfigCmd::is_config_payload(&payload) || ConfigCmd::is_noop_payload(&payload) {
+    if ConfigCmd::is_reserved_payload(&payload) {
       return Err(ConsensusErr::InvalidConfig);
     }
     if self.has_uncommitted_config() || self.is_reconfig_draining() {
@@ -74,7 +73,7 @@ impl Replica {
       key,
       payload,
     };
-    let proposer = self.create_slot_proposer(slot, role, value, FIRST_STEP)?;
+    let proposer = self.create_slot_proposer(slot, role, value)?;
     self.proposer_map.insert(slot, proposer);
     self.live_proposals.insert(key, Some(slot));
     let mut buf = StepBuf::new(self.next_commit_slot);
@@ -233,9 +232,11 @@ impl Replica {
       }
       return Ok(false);
     }
-    let is_cfg = ConfigCmd::is_config_payload(&proposal.payload);
-    self.notify_preempted_if_lost(slot, proposal.key, is_cfg, &mut buf.pre_act);
+    let is_cfg_prop = ConfigCmd::is_config_payload(&proposal.payload);
+    self.notify_preempted_if_lost(slot, proposal.key, is_cfg_prop, &mut buf.pre_act);
     self.register_map.remove(&slot);
+    self.aborted_cfg_slots.remove(&slot);
+    self.pending_gap_slots.remove(&slot);
     self.note_known_slot(slot);
     self.decided_map.insert(slot, proposal.clone());
     buf.dur_rec.push(PersistRecord::Decided {
@@ -583,36 +584,32 @@ impl Replica {
     if !slot_cfg.is_voter(from) || req_cfg_epoch != slot_cfg.cfg_epoch {
       return;
     }
-    let (is_cfg_prop, cur_step) = match self.proposer_map.get(&slot) {
-      Some(p) if p.cfg_epoch() == req_cfg_epoch => (p.is_config_proposal(), p.step()),
+    let (is_cfg_prop, cur_step, suppressed_cfg) = match self.proposer_map.get(&slot) {
+      Some(p) if p.cfg_epoch() == req_cfg_epoch => (
+        p.is_config_proposal(),
+        p.step(),
+        reply
+          .first
+          .as_ref()
+          .is_some_and(|prop| p.is_suppressed_cfg(prop)),
+      ),
       _ => return,
     };
-    let reply_has_cfg = reply
-      .first
-      .as_ref()
-      .is_some_and(|p| ConfigCmd::is_config_payload(&p.payload))
-      || reply
-        .prev_agg
+    if reply.req_step != cur_step || reply.step < cur_step {
+      return;
+    }
+    let phase0_cfg = cur_step.is_multiple_of(4)
+      && reply
+        .first
         .as_ref()
         .is_some_and(|p| ConfigCmd::is_config_payload(&p.payload));
-    if reply_has_cfg && !is_cfg_prop && self.has_slot_above(slot) {
-      let bump_from = reply.step.max(cur_step);
-      if self.has_decided_above(slot) {
-        self.on_catch_up_req(from, Slot(slot.0.saturating_add(1)), out);
-        self.proposer_map.remove(&slot);
-        self.drive_gap_slot_from_step(slot, Some(next_phase0_step(bump_from)), out);
-      } else if let Some(hi) = self.lowest_higher_active_slot(slot) {
-        self.proposer_map.remove(&slot);
-        out.push(Action::Send(Envelope {
-          from: self.self_id,
-          to: from,
-          msg: Msg::HigherSlotReject {
-            rejected_slot: slot,
-            higher_slot: hi,
-            cfg_epoch: req_cfg_epoch,
-          },
-        }));
-      }
+    if phase0_cfg
+      && !is_cfg_prop
+      && reply.step == cur_step
+      && !suppressed_cfg
+      && self.has_slot_above(slot)
+    {
+      self.send_higher_slot_hint(from, slot, req_cfg_epoch, out);
       return;
     }
     let Some(proposer) = self.proposer_map.get_mut(&slot) else {

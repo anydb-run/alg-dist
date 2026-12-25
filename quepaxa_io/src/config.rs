@@ -14,6 +14,42 @@ const KIND_JOINT: u8 = 1;
 const KIND_FINALIZE: u8 = 2;
 const KIND_NOOP: u8 = 3;
 
+const fn const_crc32(bytes: &[u8], len: usize) -> u32 {
+  let mut crc = 0xFFFF_FFFF_u32;
+  let mut i = 0;
+  while i < len {
+    crc ^= bytes[i] as u32;
+    let mut bit = 0;
+    while bit < 8 {
+      let mask = (crc & 1).wrapping_neg();
+      crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+      bit += 1;
+    }
+    i += 1;
+  }
+  !crc
+}
+
+const fn build_noop_frame() -> [u8; CFG_MAGIC.len() + 1 + 4] {
+  let mut frame = [0u8; CFG_MAGIC.len() + 1 + 4];
+  let mut i = 0;
+  while i < CFG_MAGIC.len() {
+    frame[i] = CFG_MAGIC[i];
+    i += 1;
+  }
+  frame[CFG_MAGIC.len()] = KIND_NOOP;
+  let body_end = CFG_MAGIC.len() + 1;
+  let crc = const_crc32(&frame, body_end);
+  let crc_bytes = crc.to_le_bytes();
+  frame[body_end] = crc_bytes[0];
+  frame[body_end + 1] = crc_bytes[1];
+  frame[body_end + 2] = crc_bytes[2];
+  frame[body_end + 3] = crc_bytes[3];
+  frame
+}
+
+const NOOP_FRAME: [u8; CFG_MAGIC.len() + 1 + 4] = build_noop_frame();
+
 /// Committed voting phase of the witness group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoterPhase {
@@ -163,57 +199,8 @@ impl ConfigCmd {
   /// Attempts to decode and verify a log payload as a [`ConfigCmd`].
   #[must_use]
   pub fn decode(raw: &[u8]) -> Option<Self> {
-    if raw.len() < CFG_MAGIC.len() + 1 + 8 + 4 {
-      return None;
-    }
-    if raw[..CFG_MAGIC.len()] != CFG_MAGIC {
-      return None;
-    }
-    let body_end = raw.len() - 4;
-    let want_crc = u32::from_le_bytes([
-      raw[body_end],
-      raw[body_end + 1],
-      raw[body_end + 2],
-      raw[body_end + 3],
-    ]);
-    if crc32(&raw[..body_end]) != want_crc {
-      return None;
-    }
-    let mut cur = &raw[CFG_MAGIC.len()..body_end];
-    let kind = *cur.first()?;
-    cur = &cur[1..];
-    if cur.len() < 8 {
-      return None;
-    }
-    let cfg_epoch = u64::from_le_bytes([
-      cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
-    ]);
-    cur = &cur[8..];
-    match kind {
-      KIND_JOINT => {
-        let (old_li, rest) = read_node_li(cur)?;
-        let (new_li, rest) = read_node_li(rest)?;
-        if !rest.is_empty() {
-          return None;
-        }
-        validate_sorted_unique(&old_li).ok()?;
-        validate_sorted_unique(&new_li).ok()?;
-        Some(Self::Joint {
-          cfg_epoch,
-          old_li,
-          new_li,
-        })
-      }
-      KIND_FINALIZE => {
-        let (new_li, rest) = read_node_li(cur)?;
-        if !rest.is_empty() {
-          return None;
-        }
-        validate_sorted_unique(&new_li).ok()?;
-        Some(Self::Finalize { cfg_epoch, new_li })
-      }
-      _ => None,
-    }
+    let (kind, body) = verify_ctrl_frame(raw)?;
+    decode_ctrl_body(kind, body)
   }
 
   /// Returns `true` when `raw` decodes as a valid CRC32-verified [`ConfigCmd`].
@@ -225,31 +212,25 @@ impl ConfigCmd {
   /// Encodes an internal gap-fill noop control frame using the consensus magic and CRC32 checksum.
   #[must_use]
   pub fn encode_noop() -> Vec<u8> {
-    let mut buf = Vec::with_capacity(CFG_MAGIC.len() + 1 + 4);
-    buf.extend_from_slice(&CFG_MAGIC);
-    buf.push(KIND_NOOP);
-    let checksum = crc32(&buf);
-    buf.extend_from_slice(&checksum.to_le_bytes());
-    buf
+    NOOP_FRAME.to_vec()
   }
 
   /// Returns `true` when `raw` is a valid CRC32-verified internal gap-fill noop control frame.
   #[must_use]
   pub fn is_noop_payload(raw: &[u8]) -> bool {
-    let body_end = CFG_MAGIC.len() + 1;
-    if raw.len() != body_end + 4 {
+    verify_ctrl_frame(raw).is_some_and(|(kind, body)| kind == KIND_NOOP && body.is_empty())
+  }
+
+  /// Returns `true` when `raw` is any valid CRC32-verified internal control frame (`ConfigCmd` or gap-fill noop).
+  #[must_use]
+  pub fn is_reserved_payload(raw: &[u8]) -> bool {
+    let Some((kind, body)) = verify_ctrl_frame(raw) else {
       return false;
+    };
+    match kind {
+      KIND_NOOP => body.is_empty(),
+      _ => decode_ctrl_body(kind, body).is_some(),
     }
-    if raw[..CFG_MAGIC.len()] != CFG_MAGIC || raw[CFG_MAGIC.len()] != KIND_NOOP {
-      return false;
-    }
-    let want_crc = u32::from_le_bytes([
-      raw[body_end],
-      raw[body_end + 1],
-      raw[body_end + 2],
-      raw[body_end + 3],
-    ]);
-    crc32(&raw[..body_end]) == want_crc
   }
 
   /// Converts this decided command into the [`VoterConfig`] taking effect at `effective_slot`.
@@ -271,6 +252,58 @@ impl ConfigCmd {
         phase: VoterPhase::Single { voter_li: new_li },
       },
     }
+  }
+}
+
+fn verify_ctrl_frame(raw: &[u8]) -> Option<(u8, &[u8])> {
+  if raw.len() < CFG_MAGIC.len() + 1 + 4 || raw[..CFG_MAGIC.len()] != CFG_MAGIC {
+    return None;
+  }
+  let body_end = raw.len() - 4;
+  let want_crc = u32::from_le_bytes([
+    raw[body_end],
+    raw[body_end + 1],
+    raw[body_end + 2],
+    raw[body_end + 3],
+  ]);
+  if crc32(&raw[..body_end]) != want_crc {
+    return None;
+  }
+  Some((raw[CFG_MAGIC.len()], &raw[CFG_MAGIC.len() + 1..body_end]))
+}
+
+fn decode_ctrl_body(kind: u8, mut cur: &[u8]) -> Option<ConfigCmd> {
+  if cur.len() < 8 {
+    return None;
+  }
+  let cfg_epoch = u64::from_le_bytes([
+    cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
+  ]);
+  cur = &cur[8..];
+  match kind {
+    KIND_JOINT => {
+      let (old_li, rest) = read_node_li(cur)?;
+      let (new_li, rest) = read_node_li(rest)?;
+      if !rest.is_empty() {
+        return None;
+      }
+      validate_sorted_unique(&old_li).ok()?;
+      validate_sorted_unique(&new_li).ok()?;
+      Some(ConfigCmd::Joint {
+        cfg_epoch,
+        old_li,
+        new_li,
+      })
+    }
+    KIND_FINALIZE => {
+      let (new_li, rest) = read_node_li(cur)?;
+      if !rest.is_empty() {
+        return None;
+      }
+      validate_sorted_unique(&new_li).ok()?;
+      Some(ConfigCmd::Finalize { cfg_epoch, new_li })
+    }
+    _ => None,
   }
 }
 

@@ -12,6 +12,13 @@ use crate::{
 
 const MAX_PROPOSER_PEERS: usize = 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CfgFilter {
+  None,
+  SuppressFollower,
+  SuppressAll,
+}
+
 /// Recorder answer paired with the request step it answered.
 #[derive(Debug, Clone)]
 pub struct Reply {
@@ -112,6 +119,7 @@ pub struct SlotProposer {
   new_mask: u64,
   new_quorum: usize,
   role: ProposerRole,
+  cfg_filter: CfgFilter,
   step: Step,
   own_key: ValueKey,
   working: Proposal,
@@ -150,26 +158,6 @@ impl SlotProposer {
     value: Proposal,
     rng: &mut PriorityRng,
   ) -> ConsensusResult<Self> {
-    Self::new_with_epoch_at_step(spec, cfg_epoch, FIRST_STEP, role, value, rng)
-  }
-
-  /// Creates a proposer tagged with `cfg_epoch` starting at `start_step`.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`ConsensusErr::InvalidMemberSet`] when the combined voter union is empty or exceeds 64 members,
-  /// or [`ConsensusErr::InvalidConfig`] when `start_step` is outside `[FIRST_STEP, MAX_STEP]`.
-  pub(crate) fn new_with_epoch_at_step(
-    spec: impl Into<QuorumSpec>,
-    cfg_epoch: u64,
-    start_step: Step,
-    role: ProposerRole,
-    value: Proposal,
-    rng: &mut PriorityRng,
-  ) -> ConsensusResult<Self> {
-    if !(FIRST_STEP..=MAX_STEP).contains(&start_step) {
-      return Err(ConsensusErr::InvalidConfig);
-    }
     let spec = spec.into();
     let (all_peers, old_quorum, new_quorum, old_mask, new_mask) = match spec {
       QuorumSpec::Single(peer_li) => {
@@ -220,7 +208,8 @@ impl SlotProposer {
       new_mask,
       new_quorum,
       role,
-      step: start_step,
+      cfg_filter: CfgFilter::None,
+      step: FIRST_STEP,
       own_key,
       working,
       reply_mask: 0,
@@ -232,6 +221,29 @@ impl SlotProposer {
     };
     proposer.prepare(rng);
     Ok(proposer)
+  }
+
+  pub(crate) fn set_cfg_filter(&mut self, filter: CfgFilter) {
+    self.cfg_filter = filter;
+    if self
+      .best_first
+      .as_ref()
+      .is_some_and(|p| self.is_suppressed_cfg(p))
+    {
+      self.best_first = None;
+    }
+  }
+
+  #[inline]
+  pub(crate) fn is_suppressed_cfg(&self, prop: &Proposal) -> bool {
+    if self.step != FIRST_STEP || !ConfigCmd::is_config_payload(&prop.payload) {
+      return false;
+    }
+    match self.cfg_filter {
+      CfgFilter::None => false,
+      CfgFilter::SuppressFollower => prop.priority < LEADER_PRIORITY,
+      CfgFilter::SuppressAll => true,
+    }
   }
 
   /// Returns the voter configuration epoch governing this proposer.
@@ -341,9 +353,26 @@ impl SlotProposer {
 
   #[inline]
   fn update_best_first(&mut self, cand: Option<Proposal>) {
-    if let Some(prop) = cand
-      && self.best_first.as_ref().is_none_or(|cur| prop > *cur)
-    {
+    let Some(prop) = cand else {
+      return;
+    };
+    if self.is_suppressed_cfg(&prop) {
+      return;
+    }
+    let replace = match &self.best_first {
+      None => true,
+      Some(cur) if self.cfg_filter != CfgFilter::None => {
+        let cur_noop = ConfigCmd::is_noop_payload(&cur.payload);
+        let new_noop = ConfigCmd::is_noop_payload(&prop.payload);
+        match (cur_noop, new_noop) {
+          (true, false) => true,
+          (false, true) => false,
+          _ => prop > *cur,
+        }
+      }
+      Some(cur) => prop > *cur,
+    };
+    if replace {
       self.best_first = Some(prop);
     }
   }

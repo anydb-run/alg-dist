@@ -8,7 +8,7 @@ mod recover;
 mod types;
 
 use core::fmt::{Debug, Formatter, Result as FmtResult};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
@@ -57,6 +57,8 @@ pub struct Replica {
   proposer_map: HashMap<Slot, SlotProposer>,
   decided_map: BTreeMap<Slot, Proposal>,
   gap_first_seen: BTreeMap<Slot, u64>,
+  pending_gap_slots: BTreeSet<Slot>,
+  aborted_cfg_slots: HashSet<Slot>,
   fast_path_count: u64,
   fenced: bool,
 }
@@ -130,6 +132,8 @@ impl Replica {
       proposer_map: HashMap::new(),
       decided_map: BTreeMap::new(),
       gap_first_seen: BTreeMap::new(),
+      pending_gap_slots: BTreeSet::new(),
+      aborted_cfg_slots: HashSet::new(),
       fast_path_count: 0,
       fenced: false,
     })
@@ -225,6 +229,8 @@ impl Replica {
     self.fenced = true;
     self.pending_persist.clear();
     self.unpersisted_slots.clear();
+    self.pending_gap_slots.clear();
+    self.aborted_cfg_slots.clear();
     self.proposer_map.clear();
     let mut dropped: Vec<(ValueKey, Option<Slot>)> = self.live_proposals.drain().collect();
     dropped.sort_unstable_by_key(|(key, _)| *key);
@@ -446,6 +452,8 @@ impl Replica {
     }
     self.register_map.retain(|&s, _| s > through);
     self.gap_first_seen.retain(|&s, _| s > through);
+    self.pending_gap_slots.retain(|&s| s > through);
+    self.aborted_cfg_slots.retain(|&s| s > through);
     self.prune_cfg_history_through(through);
     let mut dropped_keys = Vec::new();
     self.proposer_map.retain(|&s, p| {
