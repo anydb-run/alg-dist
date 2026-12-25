@@ -4,9 +4,9 @@ use aok::{OK, Void};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
 use quepaxa_io::{
-  Action, ConsensusCfg, ConsensusErr, DropReason, Envelope, FIRST_STEP, Input, LEADER_PRIORITY,
-  Msg, PersistId, PersistMode, PersistRecord, Proposal, Replica, Slot, Snapshot, Summary, ValueKey,
-  VoterPhase, crc32,
+  Action, ConfigCmd, ConsensusCfg, ConsensusErr, DropReason, Envelope, FIRST_STEP, Input,
+  LEADER_PRIORITY, Msg, PersistId, PersistMode, PersistRecord, Proposal, Replica, Slot, Snapshot,
+  Summary, ValueKey, VoterPhase, crc32,
 };
 
 #[ctor::ctor(unsafe)]
@@ -298,7 +298,10 @@ fn install_snapshot_crash_and_validation() -> Void {
 
   // Standard IEEE CRC32 ground-truth vectors match Snapshot::crc32.
   assert_eq!(crc32(b""), 0);
-  assert_eq!(Snapshot::new(Slot(4), b"123456789".to_vec()).crc32, 0xcbf4_3926);
+  assert_eq!(
+    Snapshot::new(Slot(4), b"123456789".to_vec()).crc32,
+    0xcbf4_3926
+  );
 
   // Valid snapshot emits atomic Replace before updating durable state.
   let good = Snapshot::new(Slot(4), b"good-state".to_vec());
@@ -1036,5 +1039,97 @@ fn if33_live_gate_slot_handoff_no_initial_commit_and_crash_restart() -> Void {
   for id in [a, b, d] {
     assert_eq!(crash_sim.replica_map[&id].member_li(), &[a, b, d]);
   }
+  OK
+}
+
+#[test]
+fn rv11_01_recover_replays_valid_config_over_large_data_and_rejects_invalid_config() -> Void {
+  let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+  let cfg = cfg_for(a, &[a, b, c]);
+
+  // Committed ordinary proposals (large payloads), one valid Joint config at slot 2,
+  // and one decided-but-uncommitted bogus Finalize at slot 3 (>= durable_next_commit_slot).
+  let valid_joint = ConfigCmd::Joint {
+    cfg_epoch: 1,
+    old_li: vec![a, b, c],
+    new_li: vec![a, b, d],
+  };
+  let future_bogus = ConfigCmd::Finalize {
+    cfg_epoch: 99,
+    new_li: vec![d],
+  };
+  let base_records = vec![
+    PersistRecord::Meta {
+      member_li: vec![a, b, c],
+      tick_now: 10,
+      next_seq: 4,
+      next_commit_slot: 3,
+      snap_through: None,
+      voter_cfg: None,
+    },
+    PersistRecord::Decided {
+      slot: Slot(0),
+      proposal: Proposal {
+        priority: 0,
+        key: ValueKey { origin: a, seq: 0 },
+        payload: vec![0xAB; 16 * 1024],
+      },
+    },
+    PersistRecord::Decided {
+      slot: Slot(1),
+      proposal: Proposal {
+        priority: 0,
+        key: ValueKey { origin: a, seq: 1 },
+        payload: vec![0xCD; 16 * 1024],
+      },
+    },
+    PersistRecord::Decided {
+      slot: Slot(2),
+      proposal: Proposal {
+        priority: 0,
+        key: ValueKey { origin: a, seq: 2 },
+        payload: valid_joint.encode(),
+      },
+    },
+    PersistRecord::Decided {
+      slot: Slot(3),
+      proposal: Proposal {
+        priority: 0,
+        key: ValueKey { origin: a, seq: 3 },
+        payload: future_bogus.encode(),
+      },
+    },
+  ];
+  let rep = Replica::recover(cfg.clone(), &base_records, 10)?;
+  assert_eq!(rep.committed_cfg().cfg_epoch, 1);
+  assert_eq!(rep.committed_cfg().effective_slot, Slot(3));
+  assert_eq!(rep.member_li(), &[a, b, c, d]);
+
+  // A committed invalid config transition (Finalize directly from Single / skipped epoch)
+  // below durable_next_commit_slot must fail closed rather than silently staying stale.
+  let bad_records = vec![
+    PersistRecord::Meta {
+      member_li: vec![a, b, c],
+      tick_now: 10,
+      next_seq: 1,
+      next_commit_slot: 1,
+      snap_through: None,
+      voter_cfg: None,
+    },
+    PersistRecord::Decided {
+      slot: Slot(0),
+      proposal: Proposal {
+        priority: 0,
+        key: ValueKey { origin: a, seq: 0 },
+        payload: ConfigCmd::Finalize {
+          cfg_epoch: 1,
+          new_li: vec![a, b, d],
+        }
+        .encode(),
+      },
+    },
+  ];
+  let err = Replica::recover(cfg, &bad_records, 10).unwrap_err();
+  assert_eq!(err, ConsensusErr::MemberMismatch);
   OK
 }

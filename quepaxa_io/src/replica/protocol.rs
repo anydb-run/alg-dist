@@ -48,8 +48,8 @@ impl Replica {
           self.durable_next_commit_slot = self.durable_next_commit_slot.max(new_next_commit);
           for (slot, key, payload) in entries {
             self.live_proposals.remove(&key);
-            if ConfigCmd::is_config_payload(&payload) {
-              if let Some(next_cfg) = self.apply_committed_config(slot, &payload) {
+            if let Some(cmd) = ConfigCmd::decode(&payload) {
+              if let Ok(Some(next_cfg)) = self.apply_committed_config_cmd(slot, cmd) {
                 self.on_committed_config_applied(next_cfg.effective_slot, out);
                 if self.snap_through.is_none_or(|s| slot > s) {
                   out.push(Action::ConfigChanged(next_cfg));

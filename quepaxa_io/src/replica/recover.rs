@@ -129,21 +129,19 @@ impl Replica {
     if let Some(last_committed) = self.next_commit_slot.checked_sub(1) {
       self.note_known_slot(Slot(last_committed));
     }
-    let committed_cfg_entries: Vec<(Slot, Vec<u8>)> = self
+    let committed_cfg_entries: Vec<(Slot, crate::config::ConfigCmd)> = self
       .decided_map
-      .iter()
-      .filter(|(s, _)| s.0 < self.durable_next_commit_slot)
-      .map(|(&s, p)| (s, p.payload.clone()))
+      .range(..Slot(self.durable_next_commit_slot))
+      .filter_map(|(&slot, proposal)| {
+        let cmd = crate::config::ConfigCmd::decode(&proposal.payload)?;
+        (cmd.cfg_epoch() > self.committed_cfg.cfg_epoch).then_some((slot, cmd))
+      })
       .collect();
-    for (slot, payload) in committed_cfg_entries {
-      if let Some(cmd) = crate::config::ConfigCmd::decode(&payload)
-        && cmd.cfg_epoch() > self.committed_cfg.cfg_epoch
-      {
-        if !self.validate_incoming_config_cmd(slot, &cmd) {
-          return Err(ConsensusErr::MemberMismatch);
-        }
-        let _ = self.apply_committed_config(slot, &payload);
+    for (slot, cmd) in committed_cfg_entries {
+      if !self.validate_incoming_config_cmd(slot, &cmd) {
+        return Err(ConsensusErr::MemberMismatch);
       }
+      self.apply_committed_config_cmd(slot, cmd)?;
     }
     Ok(())
   }

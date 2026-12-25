@@ -407,22 +407,19 @@ impl Replica {
     slot
   }
 
-  pub(super) fn apply_committed_config(
+  pub(super) fn apply_committed_config_cmd(
     &mut self,
     slot: Slot,
-    payload: &[u8],
-  ) -> Option<VoterConfig> {
-    let cmd = ConfigCmd::decode(payload)?;
+    cmd: ConfigCmd,
+  ) -> ConsensusResult<Option<VoterConfig>> {
     let effective_slot = Slot(slot.0.saturating_add(1));
     if cmd.cfg_epoch() <= self.committed_cfg.cfg_epoch {
-      return None;
+      return Ok(None);
     }
     let next_cfg = cmd.into_voter_config(effective_slot);
-    if next_cfg.validate().is_err() {
-      return None;
-    }
+    next_cfg.validate()?;
     self.install_committed_cfg(next_cfg.clone());
-    Some(next_cfg)
+    Ok(Some(next_cfg))
   }
 
   pub(super) fn install_committed_cfg(&mut self, next_cfg: VoterConfig) {
