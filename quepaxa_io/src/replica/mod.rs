@@ -12,7 +12,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
 
 pub use self::types::{Action, ConsensusCfg, DropReason, Input, MAX_WITNESS_MEMBER};
-use self::types::{PendingPersist, PendingReconfig, PersistEffect, StepBuf};
+use self::types::{PendingPersist, PendingReconfig, PersistEffect, RegisterEntry, StepBuf};
 use crate::{
   config::{VoterConfig, normalize_voter_li},
   durable::{PersistId, PersistMode, PersistRecord, Snapshot},
@@ -20,7 +20,6 @@ use crate::{
   msg::{Envelope, Msg},
   proposal::{PriorityRng, Proposal, Slot, ValueKey},
   proposer::SlotProposer,
-  register::Register,
 };
 
 /// Pure Sans-IO witness group replica driven exclusively by [`Replica::step`].
@@ -52,7 +51,7 @@ pub struct Replica {
   max_known_slot: Option<u64>,
   snap_through: Option<Slot>,
   pending_snap_through: Option<Slot>,
-  register_map: HashMap<Slot, Register>,
+  register_map: HashMap<Slot, RegisterEntry>,
   proposer_map: HashMap<Slot, SlotProposer>,
   decided_map: BTreeMap<Slot, Proposal>,
   fast_path_count: u64,

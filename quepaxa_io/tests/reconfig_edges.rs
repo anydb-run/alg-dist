@@ -1,0 +1,495 @@
+use std::{collections::VecDeque, time::Instant};
+
+use aok::{OK, Void};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use memento_hash::NodeId;
+use quepaxa_io::{
+  Action, ConfigCmd, ConsensusCfg, ConsensusErr, DropReason, Envelope, FIRST_STEP, Input,
+  LEADER_PRIORITY, Msg, PersistRecord, Proposal, ProposerRole, QuorumSpec, Register, Replica, Slot,
+  SlotProposer, ValueKey,
+};
+
+#[ctor::ctor(unsafe)]
+fn _log_init() {
+  log_init::init();
+}
+
+fn cfg_for(id: NodeId, member_li: &[NodeId]) -> ConsensusCfg {
+  ConsensusCfg {
+    self_id: id,
+    member_li: member_li.to_vec(),
+    retransmit_tick: 2,
+    heartbeat_tick: 4,
+    max_payload_byte: 4096,
+  }
+}
+
+struct EdgeCluster {
+  node_li: Vec<NodeId>,
+  replica_map: HashMap<NodeId, Replica>,
+  queue: VecDeque<Envelope>,
+  dropped_map: HashMap<NodeId, Vec<(ValueKey, Option<Slot>, DropReason)>>,
+}
+
+impl EdgeCluster {
+  fn new(members: &[NodeId], learners: &[NodeId]) -> Self {
+    let mut replica_map = HashMap::with_capacity(members.len() + learners.len());
+    let mut node_li = members.to_vec();
+    for &id in members {
+      let mut rep = Replica::new(cfg_for(id, members)).unwrap();
+      for &l in learners {
+        let _ = rep.add_learner(l).unwrap();
+      }
+      replica_map.insert(id, rep);
+    }
+    for &l in learners {
+      replica_map.insert(l, Replica::new_learner(cfg_for(l, members)).unwrap());
+      if !node_li.contains(&l) {
+        node_li.push(l);
+      }
+    }
+    Self {
+      node_li,
+      replica_map,
+      queue: VecDeque::new(),
+      dropped_map: HashMap::new(),
+    }
+  }
+
+  fn apply(&mut self, node: NodeId, acts: Vec<Action>) {
+    let mut acks = Vec::new();
+    for act in acts {
+      match act {
+        Action::Persist { id, then, .. } => {
+          self.queue.extend(then);
+          acks.push(id);
+        }
+        Action::Send(env) => self.queue.push_back(env),
+        Action::Dropped { key, slot, reason } => {
+          self
+            .dropped_map
+            .entry(node)
+            .or_default()
+            .push((key, slot, reason));
+        }
+        Action::Commit { .. }
+        | Action::SnapshotInstalled(_)
+        | Action::ConfigChanged(_)
+        | Action::NeedSnapshot { .. } => {}
+      }
+    }
+    for id in acks {
+      let follow = self
+        .replica_map
+        .get_mut(&node)
+        .unwrap()
+        .step(Input::Persisted(id))
+        .unwrap();
+      if !follow.is_empty() {
+        self.apply(node, follow);
+      }
+    }
+  }
+
+  fn settle(&mut self, rounds: usize) {
+    let ids = self.node_li.clone();
+    for _ in 0..rounds {
+      for &id in &ids {
+        let acts = self
+          .replica_map
+          .get_mut(&id)
+          .unwrap()
+          .step(Input::Tick)
+          .unwrap();
+        self.apply(id, acts);
+      }
+      let mut budget = 4_000_usize;
+      while let Some(env) = self.queue.pop_front() {
+        if budget == 0 {
+          break;
+        }
+        budget -= 1;
+        let to = env.to;
+        if let Some(rep) = self.replica_map.get_mut(&to) {
+          let acts = rep.step(Input::Msg(env)).unwrap();
+          self.apply(to, acts);
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn cs1_02_retained_voter_clears_stale_proposers_and_epoch_tags_registers() -> Void {
+  let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+  let mut rep_b = Replica::new(cfg_for(b, &[a, b, c]))?;
+
+  // Node B (stays voter in Joint & Finalize) pipelines 3 epoch-0 proposals at slots 0, 1, 2.
+  let mut pids = Vec::new();
+  let (_k0, a0) = rep_b.propose(b"slot0-v0".to_vec())?;
+  let (k1, a1) = rep_b.propose(b"slot1-v0".to_vec())?;
+  let (k2, a2) = rep_b.propose(b"slot2-v0".to_vec())?;
+  for act in a0.into_iter().chain(a1).chain(a2) {
+    if let Action::Persist { id, .. } = act {
+      pids.push(id);
+    }
+  }
+  for pid in pids {
+    let _ = rep_b.step(Input::Persisted(pid))?;
+  }
+
+  // Leader A decides Joint([A,B,C] -> [A,B,D], cfg_epoch=1) at slot 0 and notifies B.
+  let joint_cmd = ConfigCmd::Joint {
+    cfg_epoch: 1,
+    old_li: vec![a, b, c],
+    new_li: vec![a, b, d],
+  };
+  let dec0 = rep_b.step(Input::Msg(Envelope {
+    from: a,
+    to: b,
+    msg: Msg::Decided {
+      slot: Slot(0),
+      proposal: Proposal {
+        priority: LEADER_PRIORITY,
+        key: ValueKey { origin: a, seq: 1 },
+        payload: joint_cmd.encode(),
+      },
+    },
+  }))?;
+
+  let mut emitted = Vec::new();
+  for act in dec0 {
+    if let Action::Persist { id, .. } = act {
+      emitted.extend(rep_b.step(Input::Persisted(id))?);
+    }
+  }
+  assert!(emitted.contains(&Action::Dropped {
+    key: k1,
+    slot: Some(Slot(1)),
+    reason: DropReason::Preempted,
+  }));
+  assert!(emitted.contains(&Action::Dropped {
+    key: k2,
+    slot: Some(Slot(2)),
+    reason: DropReason::Preempted,
+  }));
+  assert_eq!(rep_b.committed_cfg().cfg_epoch, 1);
+
+  // Epoch-1 RecordReq at slot 1 must hit a clean register, not the stale epoch-0 proposal.
+  let fin_cmd = ConfigCmd::Finalize {
+    cfg_epoch: 2,
+    new_li: vec![a, b, d],
+  };
+  let fin_prop = Proposal {
+    priority: LEADER_PRIORITY - 1,
+    key: ValueKey { origin: a, seq: 2 },
+    payload: fin_cmd.encode(),
+  };
+  let rec1_acts = rep_b.step(Input::Msg(Envelope {
+    from: a,
+    to: b,
+    msg: Msg::RecordReq {
+      slot: Slot(1),
+      step: FIRST_STEP,
+      cfg_epoch: 1,
+      proposal: fin_prop.clone(),
+    },
+  }))?;
+  let reply_summary = rec1_acts
+    .iter()
+    .find_map(|act| match act {
+      Action::Persist { then, .. } => then.iter().find_map(|env| match &env.msg {
+        Msg::RecordReply { summary, .. } => Some(summary.clone()),
+        _ => None,
+      }),
+      _ => None,
+    })
+    .expect("epoch-1 RecordReq must emit RecordReply");
+  assert_eq!(
+    reply_summary.first.as_ref().map(|p| p.key),
+    Some(fin_prop.key)
+  );
+
+  // Recovering from a WAL where Register(slot=1) predates Decided(0, Joint) must also purge stale state.
+  let mut stale_reg = Register::default();
+  stale_reg.record(
+    FIRST_STEP,
+    Proposal {
+      priority: LEADER_PRIORITY,
+      key: ValueKey { origin: b, seq: 99 },
+      payload: b"stale-epoch0-val".to_vec(),
+    },
+  );
+  let wal = vec![
+    PersistRecord::Register {
+      slot: Slot(1),
+      register: stale_reg,
+    },
+    PersistRecord::Decided {
+      slot: Slot(0),
+      proposal: Proposal {
+        priority: LEADER_PRIORITY,
+        key: ValueKey { origin: a, seq: 1 },
+        payload: joint_cmd.encode(),
+      },
+    },
+    PersistRecord::CommitFrontier {
+      next_commit_slot: 1,
+    },
+  ];
+  let mut rec_b = Replica::recover(cfg_for(b, &[a, b, c]), &wal, 10)?;
+  let rec_reply_acts = rec_b.step(Input::Msg(Envelope {
+    from: a,
+    to: b,
+    msg: Msg::RecordReq {
+      slot: Slot(1),
+      step: FIRST_STEP,
+      cfg_epoch: 1,
+      proposal: fin_prop.clone(),
+    },
+  }))?;
+  let rec_summary = rec_reply_acts
+    .iter()
+    .find_map(|act| match act {
+      Action::Persist { then, .. } => then.iter().find_map(|env| match &env.msg {
+        Msg::RecordReply { summary, .. } => Some(summary.clone()),
+        _ => None,
+      }),
+      _ => None,
+    })
+    .expect("recovered epoch-1 RecordReq must emit clean RecordReply");
+  assert_eq!(
+    rec_summary.first.as_ref().map(|p| p.key),
+    Some(fin_prop.key)
+  );
+  OK
+}
+
+#[test]
+fn cs1_05_preempted_reconfig_does_not_resurrect_and_continuous_writes_converge() -> Void {
+  let (a, b, c, d, e) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5));
+
+  // Part A: Race between A -> [A,B,D] and B -> [A,B,E]; B wins slot 0, A must never resurrect [A,B,D].
+  let mut race = EdgeCluster::new(&[a, b, c], &[d, e]);
+  race.settle(6);
+
+  // Start B's Joint([A,B,C] -> [A,B,E]) and advance B+C only, leaving A unaware at epoch 0.
+  let b_joint = race
+    .replica_map
+    .get_mut(&b)
+    .unwrap()
+    .propose_joint(vec![a, b, e])?;
+  race.apply(b, b_joint);
+  let mut deferred_to_a = Vec::new();
+  for _ in 0..4 {
+    while let Some(env) = race.queue.pop_front() {
+      if env.to == a {
+        deferred_to_a.push(env);
+        continue;
+      }
+      let to = env.to;
+      if let Some(rep) = race.replica_map.get_mut(&to) {
+        let acts = rep.step(Input::Msg(env)).unwrap();
+        race.apply(to, acts);
+      }
+    }
+  }
+  assert_eq!(race.replica_map[&a].committed_cfg().cfg_epoch, 0);
+
+  // Now A initiates competing begin_reconfig([A,B,D]), then re-deliver deferred packets and settle.
+  let a_reconf = race
+    .replica_map
+    .get_mut(&a)
+    .unwrap()
+    .begin_reconfig(vec![a, b, d])?;
+  race.apply(a, a_reconf);
+  race.queue.extend(deferred_to_a);
+  race.settle(16);
+
+  assert_eq!(race.replica_map[&b].committed_cfg().cfg_epoch, 1);
+  let b_fin = race.replica_map.get_mut(&b).unwrap().propose_finalize()?;
+  race.apply(b, b_fin);
+  race.settle(16);
+
+  for id in [a, b, e] {
+    assert_eq!(race.replica_map[&id].committed_cfg().cfg_epoch, 2);
+    assert_eq!(race.replica_map[&id].member_li(), &[a, b, e]);
+  }
+  // `d` was registered via add_learner; `remove_learner(d)` succeeds iff A's stale reconfig_state was cleared.
+  race.replica_map.get_mut(&a).unwrap().remove_learner(d)?;
+  assert!(!race.replica_map[&a].comm_peer_li().contains(&d));
+
+  // Part B: Continuous write stream during WaitingCatchup must drain and switch to [A,B,D].
+  let mut live = EdgeCluster::new(&[a, b, c], &[d]);
+  live.settle(6);
+  let acts = live
+    .replica_map
+    .get_mut(&a)
+    .unwrap()
+    .begin_reconfig(vec![a, b, d])?;
+  live.apply(a, acts);
+
+  let mut saw_drain_backpressure = false;
+  for i in 0..48_u64 {
+    match live
+      .replica_map
+      .get_mut(&a)
+      .unwrap()
+      .propose(format!("cont-{i}").into_bytes())
+    {
+      Ok((_, p_acts)) => live.apply(a, p_acts),
+      Err(ConsensusErr::ReconfigInProgress) => saw_drain_backpressure = true,
+      Err(err) => return Err(err.into()),
+    }
+    live.settle(1);
+    if live.replica_map[&a].committed_cfg().cfg_epoch == 2 {
+      break;
+    }
+  }
+  live.settle(8);
+  assert!(saw_drain_backpressure);
+  for id in [a, b, d] {
+    assert_eq!(live.replica_map[&id].member_li(), &[a, b, d]);
+    assert_eq!(live.replica_map[&id].committed_cfg().cfg_epoch, 2);
+  }
+  OK
+}
+
+#[test]
+fn cs1_06_uncompacted_log_range_scan_proposer_dedup_and_rng_diversity() -> Void {
+  let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3));
+  let total_committed = 100_000_u64;
+  let mut records = Vec::with_capacity(total_committed as usize + 1);
+  records.push(PersistRecord::Meta {
+    member_li: vec![a, b, c],
+    tick_now: 100,
+    next_seq: total_committed + 1,
+    next_commit_slot: total_committed,
+    snap_through: None,
+    voter_cfg: None,
+  });
+  for s in 0..total_committed {
+    records.push(PersistRecord::Decided {
+      slot: Slot(s),
+      proposal: Proposal {
+        priority: LEADER_PRIORITY,
+        key: ValueKey { origin: a, seq: s },
+        payload: b"x".to_vec(),
+      },
+    });
+  }
+  let mut rep = Replica::recover(cfg_for(a, &[a, b, c]), &records, 100)?;
+  let t0 = Instant::now();
+  for i in 0..200_u64 {
+    let (_, p_acts) = rep.propose(format!("fast-{i}").into_bytes())?;
+    for act in p_acts {
+      if let Action::Persist { id, .. } = act {
+        let _ = rep.step(Input::Persisted(id))?;
+      }
+    }
+    let rec_acts = rep.step(Input::Msg(Envelope {
+      from: b,
+      to: a,
+      msg: Msg::RecordReq {
+        slot: Slot(total_committed + i),
+        step: FIRST_STEP + 4,
+        cfg_epoch: 0,
+        proposal: Proposal {
+          priority: LEADER_PRIORITY - 1,
+          key: ValueKey {
+            origin: b,
+            seq: i + 1,
+          },
+          payload: b"req".to_vec(),
+        },
+      },
+    }))?;
+    for act in rec_acts {
+      if let Action::Persist { id, .. } = act {
+        let _ = rep.step(Input::Persisted(id))?;
+      }
+    }
+  }
+  assert!(
+    t0.elapsed().as_millis() < 500,
+    "O(N^2) regression on 100k uncompacted log: elapsed {:?}",
+    t0.elapsed()
+  );
+
+  // Duplicate NodeId in QuorumSpec::Single must deduplicate before computing majority quorum (3 -> 2).
+  let mut rng = quepaxa_io::PriorityRng::new(b);
+  let prop = Proposal {
+    priority: 0,
+    key: ValueKey { origin: b, seq: 1 },
+    payload: b"dedup".to_vec(),
+  };
+  let mut sp = SlotProposer::new_with_epoch(
+    QuorumSpec::Single(vec![c, a, c, b]),
+    0,
+    ProposerRole::Follower,
+    prop.clone(),
+    &mut rng,
+  );
+  let req_a = sp.request_for(a).unwrap();
+  assert_eq!(
+    sp.on_reply(
+      a,
+      quepaxa_io::Reply {
+        req_step: FIRST_STEP,
+        step: FIRST_STEP,
+        first: Some(req_a),
+        prev_agg: None,
+      },
+      &mut rng,
+    ),
+    quepaxa_io::Progress::Waiting
+  );
+  let req_b = sp.request_for(b).unwrap();
+  assert_eq!(
+    sp.on_reply(
+      b,
+      quepaxa_io::Reply {
+        req_step: FIRST_STEP,
+        step: FIRST_STEP,
+        first: Some(req_b),
+        prev_agg: None,
+      },
+      &mut rng,
+    ),
+    quepaxa_io::Progress::Advanced
+  );
+
+  // Recovered replica with higher (next_seq, tick_now) produces different follower priorities
+  // than a freshly constructed replica on node B.
+  let fresh_b = Replica::new(cfg_for(b, &[a, b, c]))?;
+  let mut rec_b = Replica::recover(
+    cfg_for(b, &[a, b, c]),
+    &[PersistRecord::Meta {
+      member_li: vec![a, b, c],
+      tick_now: 777,
+      next_seq: 42,
+      next_commit_slot: 0,
+      snap_through: None,
+      voter_cfg: None,
+    }],
+    777,
+  )?;
+  let mut fresh_b = fresh_b;
+  let (_, fa) = fresh_b.propose(b"p1".to_vec())?;
+  let (_, ra) = rec_b.propose(b"p1".to_vec())?;
+  let extract_prios = |acts: &[Action]| -> HashSet<u64> {
+    let mut set = HashSet::new();
+    for act in acts {
+      if let Action::Persist { then, .. } = act {
+        for env in then {
+          if let Msg::RecordReq { proposal, .. } = &env.msg {
+            set.insert(proposal.priority);
+          }
+        }
+      }
+    }
+    set
+  };
+  assert_ne!(extract_prios(&fa), extract_prios(&ra));
+  OK
+}

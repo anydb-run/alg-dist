@@ -1,5 +1,7 @@
 //! Per-slot QuePaxa proposer state machine (Algorithm 4).
 
+use core::cmp::Ordering;
+
 use memento_hash::NodeId;
 
 use crate::{
@@ -7,7 +9,7 @@ use crate::{
   proposal::{FIRST_STEP, LEADER_PRIORITY, MAX_STEP, PriorityRng, Proposal, Step, ValueKey},
 };
 
-const INLINE_PEER_CAP: usize = 15;
+const MAX_PROPOSER_PEERS: usize = 64;
 
 /// Recorder answer paired with the request step it answered.
 #[derive(Debug, Clone)]
@@ -64,6 +66,7 @@ impl From<Vec<NodeId>> for QuorumSpec {
     Self::Single(src)
   }
 }
+
 /// Whether a proposer may use [`LEADER_PRIORITY`] at [`FIRST_STEP`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProposerRole {
@@ -73,174 +76,45 @@ pub enum ProposerRole {
   Follower,
 }
 
-#[derive(Debug, Clone)]
-enum PeerBuf {
-  Inline {
-    buf: [NodeId; INLINE_PEER_CAP],
-    len: u8,
-  },
-  Heap(Vec<NodeId>),
+fn normalize_peer_group(mut peers: Vec<NodeId>) -> Vec<NodeId> {
+  peers.sort_unstable();
+  peers.dedup();
+  peers
 }
 
-impl PeerBuf {
-  fn from_slice(src: &[NodeId]) -> Self {
-    if src.len() <= INLINE_PEER_CAP {
-      let mut buf = [NodeId(0); INLINE_PEER_CAP];
-      buf[..src.len()].copy_from_slice(src);
-      Self::Inline {
-        buf,
-        len: src.len() as u8,
-      }
-    } else {
-      Self::Heap(src.to_vec())
-    }
-  }
-
-  #[inline]
-  fn as_slice(&self) -> &[NodeId] {
-    match self {
-      Self::Inline { buf, len } => &buf[..usize::from(*len)],
-      Self::Heap(vec) => vec.as_slice(),
-    }
-  }
-}
-
-#[derive(Debug, Clone)]
-enum PriorityBuf {
-  Inline([u64; INLINE_PEER_CAP]),
-  Heap(Vec<u64>),
-}
-
-impl PriorityBuf {
-  fn new(n: usize) -> Self {
-    if n <= INLINE_PEER_CAP {
-      Self::Inline([0; INLINE_PEER_CAP])
-    } else {
-      Self::Heap(vec![0; n])
-    }
-  }
-
-  #[inline]
-  fn as_mut_slice(&mut self, n: usize) -> &mut [u64] {
-    match self {
-      Self::Inline(buf) => &mut buf[..n],
-      Self::Heap(vec) => vec.as_mut_slice(),
-    }
-  }
-
-  #[inline]
-  fn get(&self, idx: usize) -> Option<u64> {
-    match self {
-      Self::Inline(buf) => buf.get(idx).copied(),
-      Self::Heap(vec) => vec.get(idx).copied(),
-    }
-  }
-}
-
-#[derive(Debug, Clone)]
-enum ReplyMask {
-  Bits(u64),
-  Vec(Vec<bool>),
-}
-
-impl ReplyMask {
-  fn new(n: usize) -> Self {
-    if n <= 64 {
-      Self::Bits(0)
-    } else {
-      Self::Vec(vec![false; n])
-    }
-  }
-
-  #[inline]
-  fn clear(&mut self) {
-    match self {
-      Self::Bits(mask) => *mask = 0,
-      Self::Vec(vec) => vec.fill(false),
-    }
-  }
-
-  #[inline]
-  fn is_set(&self, idx: usize) -> bool {
-    match self {
-      Self::Bits(mask) => idx < 64 && (*mask & (1u64 << idx)) != 0,
-      Self::Vec(vec) => vec.get(idx).copied().unwrap_or(false),
-    }
-  }
-
-  #[inline]
-  fn insert(&mut self, idx: usize) -> bool {
-    match self {
-      Self::Bits(mask) => {
-        if idx >= 64 {
-          return false;
-        }
-        let bit = 1u64 << idx;
-        let was_unset = (*mask & bit) == 0;
-        *mask |= bit;
-        was_unset
-      }
-      Self::Vec(vec) => {
-        let Some(slot) = vec.get_mut(idx) else {
-          return false;
-        };
-        let was_unset = !*slot;
-        *slot = true;
-        was_unset
-      }
-    }
-  }
-  #[inline]
-  fn count_masked(&self, group_mask: u64, group_vec: &[bool]) -> usize {
-    match self {
-      Self::Bits(mask) => (*mask & group_mask).count_ones() as usize,
-      Self::Vec(vec) => vec
-        .iter()
-        .zip(group_vec.iter())
-        .filter(|(replied, in_grp)| **replied && **in_grp)
-        .count(),
-    }
-  }
-}
-
-fn build_group_mask(all_peers: &[NodeId], group: &[NodeId]) -> (u64, Vec<bool>) {
+/// Computes the `u64` bitmask of `group` inside sorted unique `all_peers` in `O(|all| + |group|)`.
+fn build_group_mask(all_peers: &[NodeId], group: &[NodeId]) -> u64 {
   let mut mask = 0u64;
-  let mut vec = if all_peers.len() > 64 {
-    vec![false; all_peers.len()]
-  } else {
-    Vec::new()
-  };
-  for (idx, id) in all_peers.iter().enumerate() {
-    if group.contains(id) {
-      if idx < 64 {
-        mask |= 1u64 << idx;
-      }
-      if let Some(slot) = vec.get_mut(idx) {
-        *slot = true;
-      }
+  let mut gi = 0usize;
+  for (idx, &id) in all_peers.iter().enumerate() {
+    while gi < group.len() && group[gi] < id {
+      gi += 1;
+    }
+    if gi < group.len() && group[gi] == id {
+      mask |= 1u64 << idx;
+      gi += 1;
     }
   }
-  (mask, vec)
+  mask
 }
 
 /// Stateless-on-disk proposer driving one log slot to a decision.
 #[derive(Debug, Clone)]
 pub struct SlotProposer {
-  peer_buf: PeerBuf,
-  priority_buf: PriorityBuf,
+  peers: [NodeId; MAX_PROPOSER_PEERS],
+  priorities: [u64; MAX_PROPOSER_PEERS],
+  peer_len: u8,
   randomized: bool,
   cfg_epoch: u64,
   old_mask: u64,
-  old_vec: Vec<bool>,
   old_quorum: usize,
   new_mask: u64,
-  new_vec: Vec<bool>,
   new_quorum: usize,
   role: ProposerRole,
   step: Step,
   own_key: ValueKey,
   working: Proposal,
-  reply_mask: ReplyMask,
+  reply_mask: u64,
   reply_count: usize,
   fast_path_ok: bool,
   best_first: Option<Proposal>,
@@ -260,6 +134,10 @@ impl SlotProposer {
   }
 
   /// Creates a proposer tagged with `cfg_epoch` at round 1, phase 0.
+  ///
+  /// # Panics
+  ///
+  /// Panics if the combined voter union exceeds 64 members.
   pub fn new_with_epoch(
     spec: impl Into<QuorumSpec>,
     cfg_epoch: u64,
@@ -268,43 +146,55 @@ impl SlotProposer {
     rng: &mut PriorityRng,
   ) -> Self {
     let spec = spec.into();
-    let (all_peers, old_quorum, new_quorum, old_mask, old_vec, new_mask, new_vec) = match &spec {
+    let (all_peers, old_quorum, new_quorum, old_mask, new_mask) = match spec {
       QuorumSpec::Single(peer_li) => {
-        let q = peer_li.len() / 2 + 1;
-        let (om, ov) = build_group_mask(peer_li, peer_li);
-        (peer_li.clone(), q, 0, om, ov, 0, Vec::new())
+        let sorted = normalize_peer_group(peer_li);
+        let q = sorted.len() / 2 + 1;
+        let om = if sorted.len() == MAX_PROPOSER_PEERS {
+          u64::MAX
+        } else {
+          (1u64 << sorted.len()) - 1
+        };
+        (sorted, q, 0, om, 0)
       }
       QuorumSpec::Joint { old_li, new_li } => {
-        let all = union_node_li(old_li, new_li);
-        let oq = old_li.len() / 2 + 1;
-        let nq = new_li.len() / 2 + 1;
-        let (om, ov) = build_group_mask(&all, old_li);
-        let (nm, nv) = build_group_mask(&all, new_li);
-        (all, oq, nq, om, ov, nm, nv)
+        let old_sorted = normalize_peer_group(old_li);
+        let new_sorted = normalize_peer_group(new_li);
+        let all = union_node_li(&old_sorted, &new_sorted);
+        let oq = old_sorted.len() / 2 + 1;
+        let nq = new_sorted.len() / 2 + 1;
+        let om = build_group_mask(&all, &old_sorted);
+        let nm = build_group_mask(&all, &new_sorted);
+        (all, oq, nq, om, nm)
       }
     };
     let n = all_peers.len();
+    assert!(
+      n <= MAX_PROPOSER_PEERS,
+      "proposer witness union exceeds {MAX_PROPOSER_PEERS} members"
+    );
+    let mut peers = [NodeId(0); MAX_PROPOSER_PEERS];
+    peers[..n].copy_from_slice(&all_peers);
     let own_key = value.key;
     let working = Proposal {
       priority: LEADER_PRIORITY,
       ..value
     };
     let mut proposer = Self {
-      peer_buf: PeerBuf::from_slice(&all_peers),
-      priority_buf: PriorityBuf::new(n),
+      peers,
+      priorities: [0; MAX_PROPOSER_PEERS],
+      peer_len: n as u8,
       randomized: false,
       cfg_epoch,
       old_mask,
-      old_vec,
       old_quorum,
       new_mask,
-      new_vec,
       new_quorum,
       role,
       step: FIRST_STEP,
       own_key,
       working,
-      reply_mask: ReplyMask::new(n),
+      reply_mask: 0,
       reply_count: 0,
       fast_path_ok: false,
       best_first: None,
@@ -328,15 +218,20 @@ impl SlotProposer {
   }
 
   #[inline]
+  fn peer_slice(&self) -> &[NodeId] {
+    &self.peers[..usize::from(self.peer_len)]
+  }
+
+  #[inline]
   fn quorum_satisfied(&self) -> bool {
-    let old_ok = self.reply_mask.count_masked(self.old_mask, &self.old_vec) >= self.old_quorum;
+    let old_ok = (self.reply_mask & self.old_mask).count_ones() as usize >= self.old_quorum;
     if !old_ok {
       return false;
     }
     if self.new_quorum == 0 {
       return true;
     }
-    self.reply_mask.count_masked(self.new_mask, &self.new_vec) >= self.new_quorum
+    (self.reply_mask & self.new_mask).count_ones() as usize >= self.new_quorum
   }
 
   /// Returns the proposer's current step.
@@ -360,18 +255,20 @@ impl SlotProposer {
   /// Iterates over unanswered `(peer, proposal)` requests at the current step.
   pub fn pending_req(&self) -> impl Iterator<Item = (NodeId, Proposal)> + '_ {
     self
-      .peer_buf
-      .as_slice()
+      .peer_slice()
       .iter()
       .enumerate()
-      .filter(|(i, _)| !self.reply_mask.is_set(*i))
+      .filter(|(i, _)| (self.reply_mask & (1u64 << i)) == 0)
       .filter_map(|(i, &peer)| self.proposal_for_idx(i).map(|prop| (peer, prop)))
   }
 
   #[inline]
   fn proposal_for_idx(&self, idx: usize) -> Option<Proposal> {
+    if idx >= usize::from(self.peer_len) {
+      return None;
+    }
     let priority = if self.randomized {
-      self.priority_buf.get(idx)?
+      self.priorities[idx]
     } else {
       self.working.priority
     };
@@ -384,7 +281,7 @@ impl SlotProposer {
 
   #[inline]
   fn peer_index(&self, peer: NodeId) -> Option<usize> {
-    self.peer_buf.as_slice().iter().position(|&p| p == peer)
+    self.peer_slice().binary_search(&peer).ok()
   }
 
   fn prepare(&mut self, rng: &mut PriorityRng) {
@@ -392,12 +289,12 @@ impl SlotProposer {
     let randomize = self.step.is_multiple_of(4) && (self.step > FIRST_STEP || !is_leader);
     self.randomized = randomize;
     if randomize {
-      let n = self.peer_buf.as_slice().len();
-      for p in self.priority_buf.as_mut_slice(n) {
+      let n = usize::from(self.peer_len);
+      for p in &mut self.priorities[..n] {
         *p = rng.next_priority();
       }
     }
-    self.reply_mask.clear();
+    self.reply_mask = 0;
     self.reply_count = 0;
     self.fast_path_ok = self.step == FIRST_STEP && is_leader;
     self.best_first = None;
@@ -439,19 +336,22 @@ impl SlotProposer {
     if self.decided || reply.req_step != self.step {
       return Progress::Waiting;
     }
-    if reply.step > self.step {
-      let Some(first) = reply.first else {
-        return Progress::Waiting;
-      };
-      self.working = first;
-      return self.advance(reply.step, rng);
+    match reply.step.cmp(&self.step) {
+      Ordering::Greater => {
+        let Some(first) = reply.first else {
+          return Progress::Waiting;
+        };
+        self.working = first;
+        return self.advance(reply.step, rng);
+      }
+      Ordering::Less => return Progress::Waiting,
+      Ordering::Equal => {}
     }
-    if reply.step < self.step {
+    let bit = 1u64 << idx;
+    if (self.reply_mask & bit) != 0 {
       return Progress::Waiting;
     }
-    if !self.reply_mask.insert(idx) {
-      return Progress::Waiting;
-    }
+    self.reply_mask |= bit;
     let phase = self.step % 4;
     if self.step == FIRST_STEP && self.role == ProposerRole::Leader {
       let is_fast = reply

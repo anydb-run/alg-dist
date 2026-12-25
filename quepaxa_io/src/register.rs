@@ -58,4 +58,15 @@ impl Register {
       prev_agg: self.prev_agg.clone(),
     }
   }
+
+  /// Returns `true` when any recorded slot candidate (`first`, `agg`, or `prev_agg`)
+  /// encodes a cluster reconfiguration command.
+  #[inline]
+  #[must_use]
+  pub fn contains_config(&self) -> bool {
+    let is_cfg = |p: &Proposal| crate::config::ConfigCmd::is_config_payload(&p.payload);
+    self.first.as_ref().is_some_and(is_cfg)
+      || self.agg.as_ref().is_some_and(is_cfg)
+      || self.prev_agg.as_ref().is_some_and(is_cfg)
+  }
 }

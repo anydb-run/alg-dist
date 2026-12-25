@@ -1,7 +1,10 @@
 //! Crash recovery and checkpoint export for [`Replica`].
 
+use std::collections::BTreeMap;
+
+use super::types::RegisterEntry;
 use crate::{
-  config::VoterConfig,
+  config::{ConfigCmd, VoterConfig},
   durable::{PersistRecord, Snapshot},
   error::{ConsensusErr, ConsensusResult},
   proposal::Slot,
@@ -34,8 +37,13 @@ impl Replica {
   fn replay_records(&mut self, records: &[PersistRecord], tick_now: u64) -> ConsensusResult<()> {
     self.tick_now = tick_now;
     let mut meta_snap_through: Option<Option<Slot>> = None;
+    let mut meta_voter_cfg: Option<VoterConfig> = None;
     let mut snap_through_seen: Option<Slot> = None;
-    for rec in records {
+    let mut snap_voter_cfg: Option<VoterConfig> = None;
+    let mut reg_idx_map: BTreeMap<Slot, usize> = BTreeMap::new();
+    let mut decided_idx_map: BTreeMap<Slot, usize> = BTreeMap::new();
+
+    for (idx, rec) in records.iter().enumerate() {
       match rec {
         PersistRecord::Meta {
           member_li,
@@ -56,7 +64,7 @@ impl Replica {
           }
           if let Some(vc) = voter_cfg {
             vc.validate()?;
-            self.install_committed_cfg(vc.clone());
+            meta_voter_cfg = Some(vc.clone());
           }
           self.tick_now = self.tick_now.max(*rec_tick);
           self.next_seq = self.next_seq.max(*next_seq);
@@ -75,9 +83,9 @@ impl Replica {
             return Err(ConsensusErr::CorruptSnapshot);
           }
           let through = snap.through_slot;
-          snap_through_seen = Some(snap_through_seen.map_or(through, |prev| prev.max(through)));
-          if let Some(vc) = &snap.voter_cfg {
-            self.install_committed_cfg(vc.clone());
+          if snap_through_seen.is_none_or(|prev| through >= prev) {
+            snap_through_seen = Some(through);
+            snap_voter_cfg = snap.voter_cfg.clone();
           }
           if self.snap_through.is_none_or(|prev| through > prev) {
             self.snap_through = Some(through);
@@ -85,10 +93,19 @@ impl Replica {
           self.next_commit_slot = self.next_commit_slot.max(through.0.saturating_add(1));
           self.note_known_slot(through);
           self.prune_through(through, false, &mut Vec::new());
+          reg_idx_map.retain(|&s, _| s > through);
+          decided_idx_map.retain(|&s, _| s > through);
         }
         PersistRecord::Register { slot, register } => {
           if self.snap_through.is_none_or(|s| *slot > s) {
-            self.register_map.insert(*slot, register.clone());
+            self.register_map.insert(
+              *slot,
+              RegisterEntry {
+                cfg_epoch: 0,
+                register: register.clone(),
+              },
+            );
+            reg_idx_map.insert(*slot, idx);
             self.note_known_slot(*slot);
           }
         }
@@ -98,7 +115,9 @@ impl Replica {
           }
           if self.snap_through.is_none_or(|s| *slot > s) {
             self.register_map.remove(slot);
+            reg_idx_map.remove(slot);
             self.decided_map.insert(*slot, proposal.clone());
+            decided_idx_map.insert(*slot, idx);
             self.note_known_slot(*slot);
           }
         }
@@ -110,6 +129,7 @@ impl Replica {
         }
       }
     }
+
     match (meta_snap_through, snap_through_seen) {
       (Some(meta_st), snap_st) if meta_st != snap_st => {
         return Err(ConsensusErr::SnapshotMetaMismatch {
@@ -125,33 +145,98 @@ impl Replica {
       }
       _ => {}
     }
+
     self.durable_next_commit_slot = self.next_commit_slot;
     if let Some(last_committed) = self.next_commit_slot.checked_sub(1) {
       self.note_known_slot(Slot(last_committed));
     }
-    let committed_cfg_entries: Vec<(Slot, crate::config::ConfigCmd)> = self
+
+    // Install snapshot baseline configuration first so intermediate ConfigCmd entries
+    // above snap_through reconstruct the full cfg_history in strictly ascending order.
+    if let Some(svc) = snap_voter_cfg {
+      self.install_committed_cfg(svc);
+    } else if let Some(through) = snap_through_seen
+      && let Some(mvc) = &meta_voter_cfg
+    {
+      if mvc.effective_slot <= Slot(through.0.saturating_add(1)) {
+        self.install_committed_cfg(mvc.clone());
+      } else if mvc.cfg_epoch > 0 {
+        return Err(ConsensusErr::CorruptSnapshot);
+      }
+    }
+
+    let committed_cfg_entries: Vec<(Slot, ConfigCmd)> = self
       .decided_map
       .range(..Slot(self.durable_next_commit_slot))
       .filter_map(|(&slot, proposal)| {
-        let cmd = crate::config::ConfigCmd::decode(&proposal.payload)?;
+        let cmd = ConfigCmd::decode(&proposal.payload)?;
         (cmd.cfg_epoch() > self.committed_cfg.cfg_epoch).then_some((slot, cmd))
       })
       .collect();
+    let mut installed_epochs: Vec<(Slot, usize, u64)> =
+      Vec::with_capacity(committed_cfg_entries.len());
     for (slot, cmd) in committed_cfg_entries {
       if !self.validate_incoming_config_cmd(slot, &cmd) {
         return Err(ConsensusErr::MemberMismatch);
       }
-      self.apply_committed_config_cmd(slot, cmd)?;
+      if let Some(next_cfg) = self.apply_committed_config_cmd(slot, cmd)? {
+        let cmd_idx = decided_idx_map.get(&slot).copied().unwrap_or(0);
+        installed_epochs.push((next_cfg.effective_slot, cmd_idx, next_cfg.cfg_epoch));
+      }
     }
+
+    if let Some(mvc) = &meta_voter_cfg {
+      if mvc.cfg_epoch > self.committed_cfg.cfg_epoch {
+        if mvc.effective_slot > Slot(self.durable_next_commit_slot) {
+          return Err(ConsensusErr::MemberMismatch);
+        }
+        self.install_committed_cfg(mvc.clone());
+      } else if self.committed_cfg != *mvc {
+        return Err(ConsensusErr::MemberMismatch);
+      }
+    }
+
+    // Drop any WAL Register written before an epoch advance took effect on slots >= effective_slot,
+    // and bind surviving registers to their governing configuration epoch.
+    let stale_slots: Vec<Slot> = self
+      .register_map
+      .keys()
+      .copied()
+      .filter(|&reg_slot| {
+        let reg_idx = reg_idx_map.get(&reg_slot).copied().unwrap_or(0);
+        installed_epochs.iter().any(|&(eff_slot, cmd_idx, cmd_ep)| {
+          reg_slot >= eff_slot
+            && reg_idx < cmd_idx
+            && meta_voter_cfg.as_ref().is_none_or(|m| m.cfg_epoch < cmd_ep)
+        })
+      })
+      .collect();
+    for s in stale_slots {
+      self.register_map.remove(&s);
+    }
+    let reg_epochs: Vec<(Slot, u64)> = self
+      .register_map
+      .keys()
+      .copied()
+      .map(|s| (s, self.config_at(s).cfg_epoch))
+      .collect();
+    for (s, ep) in reg_epochs {
+      if let Some(entry) = self.register_map.get_mut(&s) {
+        entry.cfg_epoch = ep;
+      }
+    }
+
+    self.rng.mix_seed(self.next_seq, self.tick_now);
     Ok(())
   }
 
   /// Exports a full self-contained checkpoint suitable for atomic replace persistence.
   #[must_use]
   pub fn export_checkpoint(&self, snap: Option<Snapshot>) -> Vec<PersistRecord> {
+    let snap_through = snap.as_ref().map(|s| s.through_slot);
     self.export_checkpoint_with_cfg(
       snap,
-      self.snap_through,
+      snap_through,
       self.durable_next_commit_slot,
       self.committed_cfg.clone(),
     )
@@ -184,10 +269,10 @@ impl Replica {
       .collect();
     reg_slots.sort_unstable();
     for slot in reg_slots {
-      if let Some(reg) = self.register_map.get(&slot) {
+      if let Some(entry) = self.register_map.get(&slot) {
         records.push(PersistRecord::Register {
           slot,
-          register: reg.clone(),
+          register: entry.register.clone(),
         });
       }
     }

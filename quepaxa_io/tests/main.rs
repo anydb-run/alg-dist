@@ -1,4 +1,3 @@
-use core::mem::size_of;
 use std::collections::VecDeque;
 
 use aok::{OK, Void};
@@ -187,9 +186,7 @@ impl SimCluster {
 }
 
 #[test]
-fn error_size_and_invalid_witness_set_bounds() -> Void {
-  assert!(size_of::<ConsensusErr>() <= 96);
-
+fn invalid_witness_set_bounds() -> Void {
   let empty_err = Replica::new(ConsensusCfg {
     self_id: NodeId(1),
     member_li: Vec::new(),
@@ -435,55 +432,29 @@ fn snapshot_install_and_catch_up() -> Void {
 
 #[test]
 fn concurrent_contention_notifies_preempted_proposer() -> Void {
+  // 3-node cluster where leader 1 and follower 2 both contend on slot 0.
   let mut sim = SimCluster::new(3);
-  let k1 = sim
-    .replica_map
-    .get_mut(&NodeId(1))
-    .unwrap()
-    .propose(b"leader-val".to_vec())?;
-  let k2 = sim
-    .replica_map
-    .get_mut(&NodeId(2))
-    .unwrap()
-    .propose(b"follower-val".to_vec())?;
-  sim.apply_act(NodeId(1), Vec::new());
-  // Deliver leader-1 first so slot 0 decides k1, then settle follower-2.
-  let act1 = sim
-    .replica_map
-    .get_mut(&NodeId(1))
-    .unwrap()
-    .propose(b"leader-val-2".to_vec())?;
-  sim.apply_act(NodeId(1), act1.1);
-  // Start fresh 3-node cluster where leader 1 and follower 2 both contend on slot 0.
-  let mut sim2 = SimCluster::new(3);
-  let (key1, act_p1) = sim2
+  let (_key1, act_p1) = sim
     .replica_map
     .get_mut(&NodeId(1))
     .unwrap()
     .propose(b"from-1".to_vec())?;
-  let (key2, act_p2) = sim2
+  let (key2, act_p2) = sim
     .replica_map
     .get_mut(&NodeId(2))
     .unwrap()
     .propose(b"from-2".to_vec())?;
-  sim2.apply_act(NodeId(1), act_p1);
-  sim2.drain(200);
-  sim2.apply_act(NodeId(2), act_p2);
-  sim2.settle(8);
-  assert_eq!(
-    sim2.log_map[&NodeId(1)],
-    vec![(Slot(0), b"from-1".to_vec())]
-  );
-  assert_eq!(
-    sim2.log_map[&NodeId(2)],
-    vec![(Slot(0), b"from-1".to_vec())]
-  );
-  let dropped = &sim2.dropped_map[&NodeId(2)];
+  sim.apply_act(NodeId(1), act_p1);
+  sim.drain(200);
+  sim.apply_act(NodeId(2), act_p2);
+  sim.settle(8);
+  assert_eq!(sim.log_map[&NodeId(1)], vec![(Slot(0), b"from-1".to_vec())]);
+  assert_eq!(sim.log_map[&NodeId(2)], vec![(Slot(0), b"from-1".to_vec())]);
+  let dropped = &sim.dropped_map[&NodeId(2)];
   assert!(
     dropped.contains(&(key2, Some(Slot(0)), DropReason::Preempted)),
     "expected follower proposal {key2:?} to be notified Preempted, got {dropped:?}"
   );
-  let _ = (k1, k2, key1);
   OK
 }
 

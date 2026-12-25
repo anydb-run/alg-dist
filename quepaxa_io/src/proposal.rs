@@ -95,4 +95,13 @@ impl PriorityRng {
     z ^= z >> 31;
     (z % (LEADER_PRIORITY - 1)) + 1
   }
+
+  /// Mixes persisted sequence and clock entropy after crash recovery so restarted followers
+  /// do not replay the exact initial priority sequence.
+  #[inline]
+  pub(crate) fn mix_seed(&mut self, next_seq: u64, tick_now: u64) {
+    self.state ^=
+      next_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ tick_now.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let _ = self.next_priority();
+  }
 }

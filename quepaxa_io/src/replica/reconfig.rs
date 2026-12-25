@@ -4,7 +4,7 @@ use memento_hash::NodeId;
 
 use super::{
   Replica,
-  types::{PendingReconfig, ReconfigStage, StepBuf},
+  types::{Action, PendingReconfig, ReconfigStage, StepBuf},
 };
 use crate::{
   config::{ConfigCmd, VoterConfig, VoterPhase, normalize_voter_li},
@@ -13,6 +13,8 @@ use crate::{
   proposal::{Proposal, Slot, ValueKey},
   proposer::{ProposerRole, QuorumSpec, SlotProposer},
 };
+
+const DRAIN_CATCHUP_GAP: u64 = 4;
 
 impl Replica {
   /// Returns the committed voter configuration currently governing new slots.
@@ -122,6 +124,7 @@ impl Replica {
       candidate_li: candidate_li.clone(),
       auto_finalize: true,
       stage: ReconfigStage::WaitingCatchup,
+      drain_deadline_tick: None,
     });
     let mut out = Vec::new();
     let committed = self.heartbeat_committed_slot();
@@ -162,6 +165,7 @@ impl Replica {
       candidate_li,
       auto_finalize: false,
       stage: ReconfigStage::WaitingCatchup,
+      drain_deadline_tick: None,
     });
     let mut out = Vec::new();
     self.try_drive_reconfig(&mut out);
@@ -192,6 +196,7 @@ impl Replica {
       stage: ReconfigStage::JointInFlight {
         slot: self.committed_cfg.effective_slot,
       },
+      drain_deadline_tick: None,
     });
     let mut out = Vec::new();
     let slot = self.submit_config_cmd(
@@ -251,49 +256,81 @@ impl Replica {
       || self.durable_next_commit_slot != self.next_commit_slot
   }
 
+  pub(super) fn is_reconfig_draining(&mut self) -> bool {
+    let live_gate = self.committed_slot();
+    let Some(reconf) = self.reconfig_state.as_mut() else {
+      return false;
+    };
+    if reconf.stage != ReconfigStage::WaitingCatchup {
+      return false;
+    }
+    let within_gap = reconf.candidate_li.iter().all(|&cand| match live_gate {
+      Some(req) => self
+        .peer_committed
+        .get(&cand)
+        .is_some_and(|&s| s.0.saturating_add(DRAIN_CATCHUP_GAP) >= req.0),
+      None => self.peer_seen.contains(&cand),
+    });
+    if !within_gap {
+      reconf.drain_deadline_tick = None;
+      return false;
+    }
+    let budget = self
+      .heartbeat_tick
+      .saturating_mul(3)
+      .saturating_add(self.retransmit_tick.saturating_mul(2))
+      .max(6);
+    let deadline = *reconf
+      .drain_deadline_tick
+      .get_or_insert_with(|| self.tick_now.saturating_add(budget));
+    self.tick_now <= deadline
+  }
+
   pub(super) fn has_uncommitted_config(&self) -> bool {
-    self.decided_map.iter().any(|(&s, p)| {
-      s.0 >= self.durable_next_commit_slot && ConfigCmd::is_config_payload(&p.payload)
-    }) || self.proposer_map.iter().any(|(&s, p)| {
-      s.0 >= self.durable_next_commit_slot
-        && (p.is_config_proposal()
-          || self
-            .register_map
-            .get(&s)
-            .and_then(|r| r.first.as_ref())
-            .is_some_and(|prop| ConfigCmd::is_config_payload(&prop.payload)))
-    }) || self.register_map.iter().any(|(&s, r)| {
-      s.0 >= self.durable_next_commit_slot
-        && (r
-          .first
-          .as_ref()
-          .is_some_and(|prop| ConfigCmd::is_config_payload(&prop.payload))
-          || r
-            .agg
-            .as_ref()
-            .is_some_and(|prop| ConfigCmd::is_config_payload(&prop.payload)))
-    })
+    self.has_uncommitted_config_before(None)
   }
 
   pub(super) fn uncommitted_config_slot_below(&self, slot: Slot) -> bool {
-    self.decided_map.iter().any(|(&s, p)| {
-      s < slot && s.0 >= self.durable_next_commit_slot && ConfigCmd::is_config_payload(&p.payload)
-    }) || self.register_map.iter().any(|(&s, r)| {
-      s < slot
-        && s.0 >= self.durable_next_commit_slot
-        && (r
-          .first
-          .as_ref()
-          .is_some_and(|prop| ConfigCmd::is_config_payload(&prop.payload))
-          || r
-            .agg
-            .as_ref()
-            .is_some_and(|prop| ConfigCmd::is_config_payload(&prop.payload)))
-    })
+    self.has_uncommitted_config_before(Some(slot))
+  }
+
+  fn has_uncommitted_config_before(&self, end: Option<Slot>) -> bool {
+    let start = Slot(self.durable_next_commit_slot);
+    if let Some(limit) = end
+      && limit <= start
+    {
+      return false;
+    }
+    let decided_hit = match end {
+      Some(limit) => self
+        .decided_map
+        .range(start..limit)
+        .any(|(_, p)| ConfigCmd::is_config_payload(&p.payload)),
+      None => self
+        .decided_map
+        .range(start..)
+        .any(|(_, p)| ConfigCmd::is_config_payload(&p.payload)),
+    };
+    if decided_hit {
+      return true;
+    }
+    let reg_hit = self.register_map.iter().any(|(&s, entry)| {
+      s >= start && end.is_none_or(|limit| s < limit) && entry.register.contains_config()
+    });
+    if reg_hit {
+      return true;
+    }
+    self
+      .proposer_map
+      .iter()
+      .any(|(&s, p)| s >= start && end.is_none_or(|limit| s < limit) && p.is_config_proposal())
   }
 
   pub(super) fn has_slot_above(&self, slot: Slot) -> bool {
-    self.decided_map.keys().any(|&s| s > slot)
+    let Some(above) = slot.0.checked_add(1).map(Slot) else {
+      return false;
+    };
+    self.decided_map.range(above..).next().is_some()
       || self.register_map.keys().any(|&s| s > slot)
       || self.proposer_map.keys().any(|&s| s > slot)
   }
@@ -375,7 +412,7 @@ impl Replica {
     self.note_known_slot(slot);
     let seq = self.next_seq;
     self.next_seq = self.next_seq.saturating_add(1);
-    let slot_cfg = self.config_at(slot).clone();
+    let slot_cfg = self.config_at(slot);
     let role = if self.self_id == slot_cfg.preferred_leader() {
       ProposerRole::Leader
     } else {
@@ -390,7 +427,7 @@ impl Replica {
       key,
       payload: cmd.encode(),
     };
-    let spec = quorum_spec_for(&slot_cfg);
+    let spec = quorum_spec_for(slot_cfg);
     let proposer =
       SlotProposer::new_with_epoch(spec, slot_cfg.cfg_epoch, role, value, &mut self.rng);
     self.proposer_map.insert(slot, proposer);
@@ -432,17 +469,23 @@ impl Replica {
     self.preferred_leader = self.committed_cfg.preferred_leader();
     self.learner_set.retain(|id| !self.member_set.contains(id));
 
+    if !self.committed_cfg.is_voter(self.self_id) {
+      self.reconfig_state = None;
+      self.learner_set.clear();
+      return;
+    }
+
     if let Some(reconf) = &self.reconfig_state {
-      match (&reconf.stage, &self.committed_cfg.phase) {
-        (ReconfigStage::FinalizeInFlight { .. }, VoterPhase::Single { .. }) => {
-          self.reconfig_state = None;
+      let clear = match (&reconf.stage, &self.committed_cfg.phase) {
+        (_, VoterPhase::Single { .. })
+        | (ReconfigStage::WaitingCatchup, VoterPhase::Joint { .. }) => true,
+        (ReconfigStage::JointInFlight { .. }, VoterPhase::Joint { new_li, .. }) => {
+          *new_li != reconf.target_li
         }
-        (ReconfigStage::JointInFlight { .. }, VoterPhase::Single { voter_li })
-          if *voter_li == reconf.target_li =>
-        {
-          self.reconfig_state = None;
-        }
-        _ => {}
+        _ => false,
+      };
+      if clear {
+        self.reconfig_state = None;
       }
     }
   }
@@ -488,5 +531,3 @@ impl ConfigCmd {
     }
   }
 }
-
-use super::types::Action;

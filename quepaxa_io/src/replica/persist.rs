@@ -140,28 +140,40 @@ impl Replica {
   }
 
   fn on_committed_config_applied(&mut self, effective_slot: Slot, out: &mut Vec<Action>) {
-    if !self.committed_cfg.is_voter(self.self_id) {
-      let mut drop_slots: Vec<Slot> = self
-        .proposer_map
-        .keys()
-        .copied()
-        .filter(|&s| s >= effective_slot)
-        .collect();
-      drop_slots.sort_unstable();
-      for s in drop_slots {
-        if let Some(p) = self.proposer_map.remove(&s) {
-          let own_key = p.own_key();
-          if self.live_proposals.remove(&own_key).is_some() {
-            out.push(Action::Dropped {
-              key: own_key,
-              slot: Some(s),
-              reason: super::types::DropReason::Fenced,
-            });
-          }
+    let is_voter = self.committed_cfg.is_voter(self.self_id);
+    let mut drop_slots: Vec<Slot> = self
+      .proposer_map
+      .iter()
+      .filter_map(|(&s, p)| {
+        if s >= effective_slot && (!is_voter || p.cfg_epoch() < self.config_at(s).cfg_epoch) {
+          Some(s)
+        } else {
+          None
+        }
+      })
+      .collect();
+    drop_slots.sort_unstable();
+    for s in drop_slots {
+      if let Some(p) = self.proposer_map.remove(&s) {
+        let own_key = p.own_key();
+        if self.live_proposals.remove(&own_key).is_some() {
+          let reason = if is_voter {
+            super::types::DropReason::Preempted
+          } else {
+            super::types::DropReason::Fenced
+          };
+          out.push(Action::Dropped {
+            key: own_key,
+            slot: Some(s),
+            reason,
+          });
         }
       }
-      self.register_map.retain(|&s, _| s < effective_slot);
     }
+    let min_epoch = self.committed_cfg.cfg_epoch;
+    self
+      .register_map
+      .retain(|&s, entry| s < effective_slot || (is_voter && entry.cfg_epoch >= min_epoch));
   }
 
   pub(super) fn on_install_snapshot(
@@ -170,6 +182,11 @@ impl Replica {
     out: &mut Vec<Action>,
   ) -> ConsensusResult<()> {
     if !snap.verify() {
+      return Err(ConsensusErr::CorruptSnapshot);
+    }
+    if snap.voter_cfg.is_none()
+      && (self.committed_cfg.cfg_epoch > 0 || self.has_uncommitted_config())
+    {
       return Err(ConsensusErr::CorruptSnapshot);
     }
     let min_local = self.next_commit_slot.max(

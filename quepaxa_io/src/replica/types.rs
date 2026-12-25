@@ -144,6 +144,12 @@ pub(super) struct PendingPersist {
   pub(super) effects: Vec<PersistEffect>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct RegisterEntry {
+  pub(super) cfg_epoch: u64,
+  pub(super) register: crate::register::Register,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ReconfigStage {
   WaitingCatchup,
@@ -157,4 +163,5 @@ pub(super) struct PendingReconfig {
   pub(super) candidate_li: Vec<NodeId>,
   pub(super) auto_finalize: bool,
   pub(super) stage: ReconfigStage,
+  pub(super) drain_deadline_tick: Option<u64>,
 }
