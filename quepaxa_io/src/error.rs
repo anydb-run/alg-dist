@@ -70,6 +70,14 @@ pub enum ConsensusErr {
   /// Requested membership reconfiguration is invalid for the current phase.
   #[error("invalid witness reconfiguration: {0}")]
   InvalidReconfig(&'static str),
+  /// Local uncommitted pipeline reached the active slot window cap.
+  #[error("proposal pipeline full at slot {slot:?} (next_commit {next_commit:?})")]
+  PipelineFull {
+    /// Proposed slot exceeding the active pipeline limit.
+    slot: Slot,
+    /// Local next commit slot at rejection time.
+    next_commit: Slot,
+  },
 }
 
 /// Result alias for consensus engine operations.

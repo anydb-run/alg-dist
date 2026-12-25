@@ -1,5 +1,6 @@
 //! Sans-IO QuePaxa witness replica state machine.
 
+mod catchup;
 mod gap;
 mod persist;
 mod protocol;

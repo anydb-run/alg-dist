@@ -108,6 +108,27 @@ fn parse_listen_env_matches_pid_and_names() -> Void {
 }
 
 #[test]
+fn parse_listen_env_rejects_oom_and_fd_overflow() -> Void {
+  assert!(parse_listen_env(Some("123"), Some("2147483647"), None, 123).is_empty());
+  let boundary_overflow = (i32::MAX - 2).to_string();
+  assert!(parse_listen_env(Some("123"), Some(&boundary_overflow), None, 123).is_empty());
+  assert!(parse_listen_env(Some("123"), Some("-1"), None, 123).is_empty());
+  assert!(parse_listen_env(Some("123"), Some("999999999999"), None, 123).is_empty());
+  assert!(parse_listen_env(Some("123"), Some("1025"), None, 123).is_empty());
+
+  let li16 = parse_listen_env(Some("123"), Some("16"), None, 123);
+  assert_eq!(li16.len(), 16);
+  assert_eq!(li16[0].fd, 3);
+  assert_eq!(li16[15].fd, 18);
+
+  let li_max = parse_listen_env(Some("123"), Some("1024"), None, 123);
+  assert_eq!(li_max.len(), 1024);
+  assert_eq!(li_max[0].fd, 3);
+  assert_eq!(li_max[1023].fd, 1026);
+  OK
+}
+
+#[test]
 fn reexec_rejects_missing_binary() -> Void {
   let err = reexec(Path::new("/nonexistent/sd_reload_test_bin"), &[]).unwrap_err();
   assert!(matches!(err, Error::InvalidBinPath));

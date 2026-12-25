@@ -1,27 +1,21 @@
+#[path = "common/cfg.rs"]
+mod cfg;
+
 use std::{collections::VecDeque, time::Instant};
 
 use aok::{OK, Void};
+use cfg::cfg_for;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
 use quepaxa_io::{
-  Action, ConfigCmd, ConsensusCfg, ConsensusErr, DropReason, Envelope, FIRST_STEP, Input,
-  LEADER_PRIORITY, Msg, PersistRecord, Proposal, ProposerRole, QuorumSpec, Register, Replica, Slot,
-  SlotProposer, ValueKey,
+  Action, ConfigCmd, ConsensusErr, DropReason, Envelope, FIRST_STEP, Input, LEADER_PRIORITY, Msg,
+  PersistRecord, Proposal, ProposerRole, QuorumSpec, Register, Replica, Slot, SlotProposer,
+  ValueKey,
 };
 
 #[ctor::ctor(unsafe)]
 fn _log_init() {
   log_init::init();
-}
-
-fn cfg_for(id: NodeId, member_li: &[NodeId]) -> ConsensusCfg {
-  ConsensusCfg {
-    self_id: id,
-    member_li: member_li.to_vec(),
-    retransmit_tick: 2,
-    heartbeat_tick: 4,
-    max_payload_byte: 4096,
-  }
 }
 
 struct EdgeCluster {
@@ -382,7 +376,9 @@ fn cs1_06_uncompacted_log_range_scan_proposer_dedup_and_rng_diversity() -> Void 
   let mut rep = Replica::recover(cfg_for(a, &[a, b, c]), &records, 100)?;
   let t0 = Instant::now();
   for i in 0..200_u64 {
-    let (_, p_acts) = rep.propose(format!("fast-{i}").into_bytes())?;
+    let slot = Slot(total_committed + i);
+    let payload = format!("fast-{i}").into_bytes();
+    let (key, p_acts) = rep.propose(payload.clone())?;
     for act in p_acts {
       if let Action::Persist { id, .. } = act {
         let _ = rep.step(Input::Persisted(id))?;
@@ -392,7 +388,7 @@ fn cs1_06_uncompacted_log_range_scan_proposer_dedup_and_rng_diversity() -> Void 
       from: b,
       to: a,
       msg: Msg::RecordReq {
-        slot: Slot(total_committed + i),
+        slot,
         step: FIRST_STEP + 4,
         cfg_epoch: 0,
         proposal: Proposal {
@@ -406,6 +402,23 @@ fn cs1_06_uncompacted_log_range_scan_proposer_dedup_and_rng_diversity() -> Void 
       },
     }))?;
     for act in rec_acts {
+      if let Action::Persist { id, .. } = act {
+        let _ = rep.step(Input::Persisted(id))?;
+      }
+    }
+    let dec_acts = rep.step(Input::Msg(Envelope {
+      from: b,
+      to: a,
+      msg: Msg::Decided {
+        slot,
+        proposal: Proposal {
+          priority: LEADER_PRIORITY,
+          key,
+          payload,
+        },
+      },
+    }))?;
+    for act in dec_acts {
       if let Action::Persist { id, .. } = act {
         let _ = rep.step(Input::Persisted(id))?;
       }

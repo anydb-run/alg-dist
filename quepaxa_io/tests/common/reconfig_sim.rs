@@ -1,20 +1,12 @@
+#[path = "cfg.rs"]
+mod cfg;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+pub use cfg::cfg_for;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
-use quepaxa_io::{
-  Action, ConfigCmd, ConsensusCfg, Envelope, Input, PersistMode, PersistRecord, Replica, Slot,
-};
-
-pub fn cfg_for(id: NodeId, member_li: &[NodeId]) -> ConsensusCfg {
-  ConsensusCfg {
-    self_id: id,
-    member_li: member_li.to_vec(),
-    retransmit_tick: 2,
-    heartbeat_tick: 4,
-    max_payload_byte: 4096,
-  }
-}
+use quepaxa_io::{Action, ConfigCmd, Envelope, Input, PersistMode, PersistRecord, Replica, Slot};
 
 pub struct ReconfigSim {
   pub genesis: Vec<NodeId>,

@@ -100,28 +100,22 @@ impl Replica {
   }
 
   fn refresh_blocked_gap_filters(&mut self) {
-    if !self
-      .proposer_map
-      .values()
-      .any(|p| p.is_gap_proposer() && !p.is_config_proposal() && p.step() == FIRST_STEP)
-    {
+    let mut candidates = Vec::new();
+    for (&slot, proposer) in &self.proposer_map {
+      if !proposer.is_config_proposal() && proposer.step() == FIRST_STEP {
+        candidates.push((slot, proposer.cfg_filter()));
+      }
+    }
+    if candidates.is_empty() {
       return;
     }
     let max_active = self.max_active_slot();
-    let mut updates = Vec::new();
-    for (&slot, proposer) in &self.proposer_map {
-      if proposer.is_gap_proposer()
-        && !proposer.is_config_proposal()
-        && proposer.step() == FIRST_STEP
+    for (slot, cur_filter) in candidates {
+      let filter = self.gap_cfg_filter_with_max(slot, max_active);
+      if filter != CfgFilter::None
+        && cur_filter != filter
+        && let Some(proposer) = self.proposer_map.get_mut(&slot)
       {
-        let filter = self.gap_cfg_filter_with_max(slot, max_active);
-        if filter != CfgFilter::None && proposer.cfg_filter() != filter {
-          updates.push((slot, filter));
-        }
-      }
-    }
-    for (slot, filter) in updates {
-      if let Some(proposer) = self.proposer_map.get_mut(&slot) {
         proposer.set_cfg_filter(filter);
       }
     }
@@ -205,37 +199,30 @@ impl Replica {
     self.abort_reconfig_at_slot(rejected_slot, out);
   }
 
-  pub(super) fn push_higher_slot_reject(
-    &self,
-    to: NodeId,
-    rejected_slot: Slot,
-    higher_slot: Slot,
-    cfg_epoch: u64,
-    out: &mut Vec<Action>,
-  ) {
-    out.push(Action::Send(Envelope {
-      from: self.self_id,
-      to,
-      msg: Msg::HigherSlotReject {
-        rejected_slot,
-        higher_slot,
-        cfg_epoch,
-      },
-    }));
-  }
-
   pub(super) fn send_higher_slot_hint(
     &self,
     from: NodeId,
     slot: Slot,
     cfg_epoch: u64,
     out: &mut Vec<Action>,
-  ) {
+  ) -> bool {
     if self.has_decided_above(slot) {
       self.on_catch_up_req(from, Slot(slot.0.saturating_add(1)), out);
-    } else if let Some(hi) = self.lowest_higher_active_slot(slot) {
-      self.push_higher_slot_reject(from, slot, hi, cfg_epoch, out);
+      return true;
     }
+    if let Some(hi) = self.lowest_higher_active_slot(slot) {
+      out.push(Action::Send(Envelope {
+        from: self.self_id,
+        to: from,
+        msg: Msg::HigherSlotReject {
+          rejected_slot: slot,
+          higher_slot: hi,
+          cfg_epoch,
+        },
+      }));
+      return true;
+    }
+    false
   }
 
   fn gap_cfg_filter_with_max(&self, slot: Slot, max_active: Option<Slot>) -> CfgFilter {

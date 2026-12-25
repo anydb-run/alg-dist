@@ -16,9 +16,6 @@ use crate::{
   register::Register,
 };
 
-const MAX_CATCHUP_REPLY_BYTES: usize = 256 * 1024;
-const MAX_CATCHUP_REPLY_ENTRIES: usize = 256;
-
 impl Replica {
   /// Returns the [`ProposerRole`] that `self` would use if proposing at `slot` under `slot_cfg` (`RL4_03`).
   #[must_use]
@@ -37,6 +34,46 @@ impl Replica {
   #[must_use]
   pub fn proposer_role_for_slot(&self, slot: Slot) -> ProposerRole {
     self.slot_proposer_role(slot, self.config_at(slot))
+  }
+
+  pub(super) fn launch_local_proposer(
+    &mut self,
+    payload: Vec<u8>,
+    track_live: bool,
+    out: &mut Vec<Action>,
+  ) -> ConsensusResult<(Slot, ValueKey)> {
+    let slot = self.next_open_slot();
+    if slot.0 >= self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP) {
+      return Err(ConsensusErr::PipelineFull {
+        slot,
+        next_commit: Slot(self.next_commit_slot),
+      });
+    }
+    let seq = self.next_seq;
+    let role = self.proposer_role_for_slot(slot);
+    let key = ValueKey {
+      origin: self.self_id,
+      seq,
+    };
+    let value = Proposal {
+      priority: 0,
+      key,
+      payload,
+    };
+    let proposer = self.create_slot_proposer(slot, role, value)?;
+    self.note_known_slot(slot);
+    self.next_seq = self.next_seq.saturating_add(1);
+    self.proposer_map.insert(slot, proposer);
+    if track_live {
+      self.live_proposals.insert(key, Some(slot));
+    }
+    let mut buf = StepBuf::new(self.next_commit_slot);
+    buf.dur_rec.push(PersistRecord::Seq {
+      next_seq: self.next_seq,
+    });
+    self.drive_proposer_local(slot, &mut buf);
+    self.flush_step_buf(buf, out);
+    Ok((slot, key))
   }
 
   pub(super) fn on_propose(
@@ -59,30 +96,9 @@ impl Replica {
     if self.has_uncommitted_config() || self.is_reconfig_draining() {
       return Err(ConsensusErr::ReconfigInProgress);
     }
-    let slot = self.next_open_slot();
-    self.note_known_slot(slot);
-    let seq = self.next_seq;
-    self.next_seq = self.next_seq.saturating_add(1);
-    let role = self.proposer_role_for_slot(slot);
-    let key = ValueKey {
-      origin: self.self_id,
-      seq,
-    };
-    let value = Proposal {
-      priority: 0,
-      key,
-      payload,
-    };
-    let proposer = self.create_slot_proposer(slot, role, value)?;
-    self.proposer_map.insert(slot, proposer);
-    self.live_proposals.insert(key, Some(slot));
-    let mut buf = StepBuf::new(self.next_commit_slot);
-    buf.dur_rec.push(PersistRecord::Seq {
-      next_seq: self.next_seq,
-    });
-    self.drive_proposer_local(slot, &mut buf);
-    self.flush_step_buf(buf, out);
-    Ok(key)
+    self
+      .launch_local_proposer(payload, true, out)
+      .map(|(_, key)| key)
   }
 
   pub(super) fn drive_proposer_local(&mut self, slot: Slot, buf: &mut StepBuf) {
@@ -215,7 +231,7 @@ impl Replica {
   /// Inserts one decided slot into `decided_map` & `buf.dur_rec`.
   /// Returns `Ok(true)` if newly inserted, `Ok(false)` if already present with the same key or compacted,
   /// and `Err(())` if a conflicting `ValueKey` already occupies `slot` (must fence).
-  fn record_decision(
+  pub(super) fn record_decision(
     &mut self,
     slot: Slot,
     proposal: &Proposal,
@@ -488,8 +504,8 @@ impl Replica {
       return;
     }
     if let Some(cmd) = ConfigCmd::decode(&proposal.payload) {
-      if self.has_slot_above(slot) {
-        self.send_higher_slot_hint(from, slot, req_cfg_epoch, out);
+      if step == FIRST_STEP && self.has_slot_above(slot) {
+        let _ = self.send_higher_slot_hint(from, slot, req_cfg_epoch, out);
         self.drive_gap_slot(slot, out);
         return;
       }
@@ -523,6 +539,9 @@ impl Replica {
       self.gap_first_seen.entry(slot).or_insert(self.tick_now);
     }
     self.abort_blocked_reconfig_proposals(out);
+    if self.fenced {
+      return;
+    }
     let entry = self
       .register_map
       .entry(slot)
@@ -585,39 +604,28 @@ impl Replica {
     if !slot_cfg.is_voter(from) || req_cfg_epoch != slot_cfg.cfg_epoch {
       return;
     }
-    let (is_gap_prop, is_cfg_prop, cur_step, suppressed_cfg) = match self.proposer_map.get(&slot) {
-      Some(p) if p.cfg_epoch() == req_cfg_epoch => (
-        p.is_gap_proposer(),
-        p.is_config_proposal(),
-        p.step(),
-        reply
-          .first
-          .as_ref()
-          .is_some_and(|prop| p.is_suppressed_cfg(prop)),
-      ),
-      _ => return,
+    let Some(proposer) = self.proposer_map.get(&slot) else {
+      return;
     };
+    if proposer.cfg_epoch() != req_cfg_epoch {
+      return;
+    }
+    let cur_step = proposer.step();
     if reply.req_step != cur_step || reply.step < cur_step {
       return;
     }
-    let first_is_cfg = cur_step == FIRST_STEP
-      && reply
+    if cur_step == FIRST_STEP && reply.step == FIRST_STEP && !proposer.is_config_proposal() {
+      let first_cfg_prio = reply
         .first
         .as_ref()
-        .is_some_and(|p| ConfigCmd::is_config_payload(&p.payload));
-    if first_is_cfg
-      && is_gap_prop
-      && !is_cfg_prop
-      && reply.step == cur_step
-      && !suppressed_cfg
-      && let Some(hi) = self.lowest_higher_active_slot(slot)
-      && self
-        .proposer_map
-        .get_mut(&slot)
-        .is_some_and(|p| p.mark_higher_hint_sent(from))
-    {
-      self.push_higher_slot_reject(from, slot, hi, req_cfg_epoch, out);
-      return;
+        .filter(|p| ConfigCmd::is_config_payload(&p.payload))
+        .map(|p| p.priority);
+      if let Some(prio) = first_cfg_prio
+        && !proposer.is_suppressed_cfg_priority(prio)
+        && self.send_higher_slot_hint(from, slot, req_cfg_epoch, out)
+      {
+        return;
+      }
     }
     let Some(proposer) = self.proposer_map.get_mut(&slot) else {
       return;
@@ -634,151 +642,5 @@ impl Replica {
       }
     }
     self.flush_step_buf(buf, out);
-  }
-
-  pub(super) fn on_catch_up_req(&self, from: NodeId, from_slot: Slot, out: &mut Vec<Action>) {
-    if self.snap_through.is_some_and(|s| from_slot <= s) {
-      out.push(Action::Send(Envelope {
-        from: self.self_id,
-        to: from,
-        msg: Msg::CatchUpReply {
-          entry_li: Vec::new(),
-          snap_slot: self.snap_through,
-        },
-      }));
-      return;
-    }
-    let mut entry_li: Vec<(Slot, Proposal)> = Vec::new();
-    let mut total_bytes = 0_usize;
-    for (&s, p) in self.decided_map.range(from_slot..) {
-      let est = 64_usize.saturating_add(p.payload.len());
-      if !entry_li.is_empty()
-        && (entry_li.len() >= MAX_CATCHUP_REPLY_ENTRIES
-          || total_bytes.saturating_add(est) > MAX_CATCHUP_REPLY_BYTES)
-      {
-        break;
-      }
-      total_bytes = total_bytes.saturating_add(est);
-      entry_li.push((s, p.clone()));
-    }
-    if entry_li.is_empty() {
-      return;
-    }
-    out.push(Action::Send(Envelope {
-      from: self.self_id,
-      to: from,
-      msg: Msg::CatchUpReply {
-        entry_li,
-        snap_slot: None,
-      },
-    }));
-  }
-
-  fn on_catch_up_reply(
-    &mut self,
-    from: NodeId,
-    entry_li: Vec<(Slot, Proposal)>,
-    snap_slot: Option<Slot>,
-    out: &mut Vec<Action>,
-  ) {
-    if let Some(through) = snap_slot {
-      if !self.committed_cfg.is_voter(from) {
-        return;
-      }
-      if through.0 >= self.next_commit_slot {
-        out.push(Action::NeedSnapshot {
-          peer: from,
-          through,
-        });
-      }
-      return;
-    }
-    if entry_li.len() > MAX_CATCHUP_REPLY_ENTRIES {
-      return;
-    }
-    let before_commit = self.next_commit_slot;
-    let mut buf = StepBuf::new(self.next_commit_slot);
-    for (slot, prop) in entry_li {
-      if (!self.config_at(slot).is_voter(from) && !self.committed_cfg.is_voter(from))
-        || prop.payload.len() > self.max_payload_byte
-      {
-        continue;
-      }
-      if self.record_decision(slot, &prop, &mut buf).is_err() {
-        out.extend(self.fence());
-        return;
-      }
-    }
-    self.drain_commit(&mut buf);
-    if self.next_commit_slot > before_commit
-      && self
-        .peer_committed
-        .get(&from)
-        .is_some_and(|&ps| ps.0 >= self.next_commit_slot)
-    {
-      buf.gated_env.push(Envelope {
-        from: self.self_id,
-        to: from,
-        msg: Msg::CatchUpReq {
-          from_slot: Slot(self.next_commit_slot),
-        },
-      });
-    }
-    self.flush_step_buf(buf, out);
-    self.abort_blocked_reconfig_proposals(out);
-  }
-
-  pub(super) fn heartbeat_committed_slot(&self) -> Option<Slot> {
-    let durable = self.committed_slot()?;
-    let min_unpersisted = self.unpersisted_slots.keys().min().copied();
-    match min_unpersisted {
-      Some(u) if u <= durable => u.0.checked_sub(1).map(Slot),
-      _ => Some(durable),
-    }
-  }
-
-  pub(super) fn on_tick_inner(&mut self, drive_reconfig: bool, out: &mut Vec<Action>) {
-    self.tick_now = self.tick_now.saturating_add(1);
-    if self.tick_now.is_multiple_of(self.retransmit_tick)
-      && self.committed_cfg.is_voter(self.self_id)
-    {
-      let mut env_li = Vec::new();
-      for (&slot, proposer) in &self.proposer_map {
-        if self.unpersisted_slots.contains_key(&slot) {
-          continue;
-        }
-        self.emit_proposer_req(slot, proposer, &mut env_li);
-      }
-      for env in env_li {
-        out.push(Action::Send(env));
-      }
-    }
-    self.drive_stalled_gaps(out);
-    if self.fenced {
-      return;
-    }
-    if self.tick_now.is_multiple_of(self.heartbeat_tick) {
-      let committed = self.heartbeat_committed_slot();
-      if committed.is_some()
-        || !self.committed_cfg.is_voter(self.self_id)
-        || !self.learner_set.is_empty()
-      {
-        let peers = self.comm_peer_li();
-        out.reserve(peers.len());
-        for peer in peers {
-          out.push(Action::Send(Envelope {
-            from: self.self_id,
-            to: peer,
-            msg: Msg::Heartbeat {
-              sender: self.self_id,
-              committed_slot: committed,
-            },
-          }));
-        }
-      }
-    }
-    if drive_reconfig {
-      self.try_drive_reconfig(out);
-    }
   }
 }

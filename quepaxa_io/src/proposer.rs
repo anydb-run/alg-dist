@@ -121,7 +121,6 @@ pub struct SlotProposer {
   role: ProposerRole,
   cfg_filter: CfgFilter,
   is_gap: bool,
-  higher_hint_mask: u64,
   step: Step,
   own_key: ValueKey,
   working: Proposal,
@@ -213,7 +212,6 @@ impl SlotProposer {
       role,
       cfg_filter: CfgFilter::None,
       is_gap: false,
-      higher_hint_mask: 0,
       step: FIRST_STEP,
       own_key,
       working,
@@ -230,11 +228,6 @@ impl SlotProposer {
   }
 
   #[inline]
-  pub(crate) const fn is_gap_proposer(&self) -> bool {
-    self.is_gap
-  }
-
-  #[inline]
   pub(crate) const fn set_gap_proposer(&mut self) {
     self.is_gap = true;
   }
@@ -242,19 +235,6 @@ impl SlotProposer {
   #[inline]
   pub(crate) const fn cfg_filter(&self) -> CfgFilter {
     self.cfg_filter
-  }
-
-  #[inline]
-  pub(crate) fn mark_higher_hint_sent(&mut self, from: NodeId) -> bool {
-    let Some(idx) = self.peer_index(from) else {
-      return false;
-    };
-    let bit = 1u64 << idx;
-    if (self.higher_hint_mask & bit) != 0 {
-      return false;
-    }
-    self.higher_hint_mask |= bit;
-    true
   }
 
   #[inline]
@@ -287,15 +267,22 @@ impl SlotProposer {
   }
 
   #[inline]
-  pub(crate) fn is_suppressed_cfg(&self, prop: &Proposal) -> bool {
-    if self.step != FIRST_STEP || !ConfigCmd::is_config_payload(&prop.payload) {
+  pub(crate) const fn is_suppressed_cfg_priority(&self, priority: u64) -> bool {
+    if self.step != FIRST_STEP {
       return false;
     }
     match self.cfg_filter {
       CfgFilter::None => false,
-      CfgFilter::SuppressFollower => prop.priority < LEADER_PRIORITY,
+      CfgFilter::SuppressFollower => priority < LEADER_PRIORITY,
       CfgFilter::SuppressAll => true,
     }
+  }
+
+  #[inline]
+  pub(crate) fn is_suppressed_cfg(&self, prop: &Proposal) -> bool {
+    self.step == FIRST_STEP
+      && ConfigCmd::is_config_payload(&prop.payload)
+      && self.is_suppressed_cfg_priority(prop.priority)
   }
 
   /// Returns the voter configuration epoch governing this proposer.
@@ -393,7 +380,6 @@ impl SlotProposer {
     self.best_first = None;
     self.best_non_cfg_first = None;
     self.best_agg = None;
-    self.higher_hint_mask = 0;
   }
 
   fn advance(&mut self, step: Step, rng: &mut PriorityRng) -> Progress {

@@ -1,4 +1,8 @@
+#[path = "common/cfg.rs"]
+mod cfg;
+
 use aok::{OK, Void};
+use cfg::cfg_for;
 use memento_hash::NodeId;
 use quepaxa_io::{
   Action, ConsensusCfg, ConsensusErr, Envelope, FIRST_STEP, Input, LEADER_PRIORITY, Msg, Proposal,
@@ -10,13 +14,11 @@ fn _log_init() {
   log_init::init();
 }
 
-fn cfg_for(id: NodeId, member_li: Vec<NodeId>) -> ConsensusCfg {
+fn peer_cfg(id: NodeId, member_li: Vec<NodeId>) -> ConsensusCfg {
   ConsensusCfg {
-    self_id: id,
-    member_li,
     retransmit_tick: 10,
     heartbeat_tick: 1,
-    max_payload_byte: 4096,
+    ..cfg_for(id, &member_li)
   }
 }
 
@@ -106,7 +108,7 @@ fn rv31_01_comm_and_broadcast_peers_sorted_unique_across_orders() -> Void {
   // Cover [1, 2, 3] -> target [1, 4, 10] with learner_set containing {4, 10}
   // in both insertion orders before begin_reconfig.
   for learner_order in [[NodeId(4), NodeId(10)], [NodeId(10), NodeId(4)]] {
-    let mut rep = Replica::new(cfg_for(NodeId(1), vec![NodeId(1), NodeId(2), NodeId(3)]))?;
+    let mut rep = Replica::new(peer_cfg(NodeId(1), vec![NodeId(1), NodeId(2), NodeId(3)]))?;
     for learner in learner_order {
       let _ = rep.add_learner(learner)?;
     }
@@ -133,7 +135,7 @@ fn rv31_01_comm_and_broadcast_peers_sorted_unique_across_orders() -> Void {
   // Cover existing voter set containing an ID larger than a newly added target ID:
   // [1, 2, 3, 5] -> target [1, 4, 10] with learners {4, 10} (triggers unsorted push before binary_search).
   for learner_order in [[NodeId(4), NodeId(10)], [NodeId(10), NodeId(4)]] {
-    let mut rep = Replica::new(cfg_for(
+    let mut rep = Replica::new(peer_cfg(
       NodeId(1),
       vec![NodeId(1), NodeId(2), NodeId(3), NodeId(5)],
     ))?;
@@ -170,7 +172,7 @@ fn rv31_01_comm_and_broadcast_peers_sorted_unique_across_orders() -> Void {
 #[test]
 fn rv31_01_joint_config_and_normalize_voter_li_invariants() -> Void {
   // Unsorted initial member_li normalizes cleanly; duplicates still fail.
-  let rep = Replica::new(cfg_for(
+  let rep = Replica::new(peer_cfg(
     NodeId(3),
     vec![NodeId(10), NodeId(3), NodeId(1), NodeId(4)],
   ))?;
@@ -179,7 +181,7 @@ fn rv31_01_joint_config_and_normalize_voter_li_invariants() -> Void {
     &[NodeId(1), NodeId(3), NodeId(4), NodeId(10)]
   );
 
-  let dup_err = Replica::new(cfg_for(
+  let dup_err = Replica::new(peer_cfg(
     NodeId(1),
     vec![NodeId(10), NodeId(1), NodeId(4), NodeId(10)],
   ))
@@ -187,7 +189,7 @@ fn rv31_01_joint_config_and_normalize_voter_li_invariants() -> Void {
   assert_eq!(dup_err, ConsensusErr::InvalidMemberSet);
 
   // Verify Joint phase + out-of-order learners never emit duplicate peers.
-  let mut rep_joint = Replica::new(cfg_for(NodeId(1), vec![NodeId(1), NodeId(2), NodeId(3)]))?;
+  let mut rep_joint = Replica::new(peer_cfg(NodeId(1), vec![NodeId(1), NodeId(2), NodeId(3)]))?;
   for learner in [NodeId(10), NodeId(4), NodeId(7)] {
     let _ = rep_joint.add_learner(learner)?;
     let _ = rep_joint.step(Input::Msg(Envelope {

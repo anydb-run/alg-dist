@@ -4,14 +4,13 @@ use memento_hash::NodeId;
 
 use super::{
   Replica,
-  types::{Action, PendingReconfig, ReconfigStage, StepBuf},
+  types::{Action, PendingReconfig, ReconfigStage},
 };
 use crate::{
   config::{ConfigCmd, VoterConfig, VoterPhase, normalize_voter_li},
-  durable::PersistRecord,
   error::{ConsensusErr, ConsensusResult},
   msg::{Envelope, Msg},
-  proposal::{Proposal, Slot, ValueKey},
+  proposal::{Proposal, Slot},
   proposer::{ProposerRole, QuorumSpec, SlotProposer},
 };
 
@@ -420,29 +419,9 @@ impl Replica {
   }
 
   fn submit_config_cmd(&mut self, cmd: ConfigCmd, out: &mut Vec<Action>) -> ConsensusResult<Slot> {
-    let slot = self.next_open_slot();
-    self.note_known_slot(slot);
-    let seq = self.next_seq;
-    self.next_seq = self.next_seq.saturating_add(1);
-    let role = self.proposer_role_for_slot(slot);
-    let key = ValueKey {
-      origin: self.self_id,
-      seq,
-    };
-    let value = Proposal {
-      priority: 0,
-      key,
-      payload: cmd.encode(),
-    };
-    let proposer = self.create_slot_proposer(slot, role, value)?;
-    self.proposer_map.insert(slot, proposer);
-    let mut buf = StepBuf::new(self.next_commit_slot);
-    buf.dur_rec.push(PersistRecord::Seq {
-      next_seq: self.next_seq,
-    });
-    self.drive_proposer_local(slot, &mut buf);
-    self.flush_step_buf(buf, out);
-    Ok(slot)
+    self
+      .launch_local_proposer(cmd.encode(), false, out)
+      .map(|(slot, _)| slot)
   }
 
   pub(super) fn apply_committed_config_cmd(
