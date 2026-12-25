@@ -205,10 +205,10 @@ impl Replica {
       .next_commit_slot
       .max(target_through.0.saturating_add(1));
     self.pending_snap_through = Some(target_through);
-    let target_cfg = snap
-      .voter_cfg
-      .clone()
-      .unwrap_or_else(|| self.committed_cfg.clone());
+    let target_cfg = match &snap.voter_cfg {
+      Some(vc) if vc.cfg_epoch >= self.committed_cfg.cfg_epoch => vc.clone(),
+      _ => self.committed_cfg.clone(),
+    };
     let records = self.export_checkpoint_with_cfg(
       Some(snap.clone()),
       Some(target_through),

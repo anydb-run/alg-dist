@@ -11,7 +11,7 @@ use crate::{
   error::{ConsensusErr, ConsensusResult},
   msg::{Envelope, Msg},
   proposal::{Proposal, Slot, ValueKey},
-  proposer::{ProposerRole, QuorumSpec, SlotProposer},
+  proposer::{QuorumSpec, SlotProposer},
 };
 
 const DRAIN_CATCHUP_GAP: u64 = 4;
@@ -413,11 +413,7 @@ impl Replica {
     let seq = self.next_seq;
     self.next_seq = self.next_seq.saturating_add(1);
     let slot_cfg = self.config_at(slot);
-    let role = if self.self_id == slot_cfg.preferred_leader() {
-      ProposerRole::Leader
-    } else {
-      ProposerRole::Follower
-    };
+    let role = self.slot_proposer_role(slot, slot_cfg);
     let key = ValueKey {
       origin: self.self_id,
       seq,

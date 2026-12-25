@@ -1,6 +1,6 @@
 //! Crash recovery and checkpoint export for [`Replica`].
 
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 use super::types::RegisterEntry;
 use crate::{
@@ -186,13 +186,29 @@ impl Replica {
     }
 
     if let Some(mvc) = &meta_voter_cfg {
-      if mvc.cfg_epoch > self.committed_cfg.cfg_epoch {
-        if mvc.effective_slot > Slot(self.durable_next_commit_slot) {
-          return Err(ConsensusErr::MemberMismatch);
+      match mvc.cfg_epoch.cmp(&self.committed_cfg.cfg_epoch) {
+        Ordering::Greater => {
+          if mvc.effective_slot > Slot(self.durable_next_commit_slot) {
+            return Err(ConsensusErr::MemberMismatch);
+          }
+          self.install_committed_cfg(mvc.clone());
         }
-        self.install_committed_cfg(mvc.clone());
-      } else if self.committed_cfg != *mvc {
-        return Err(ConsensusErr::MemberMismatch);
+        Ordering::Equal => {
+          if self.committed_cfg != *mvc {
+            return Err(ConsensusErr::MemberMismatch);
+          }
+        }
+        Ordering::Less => {
+          if mvc.effective_slot > Slot(self.durable_next_commit_slot)
+            || self
+              .cfg_history
+              .iter()
+              .find(|cfg| cfg.cfg_epoch == mvc.cfg_epoch)
+              .is_none_or(|hist| hist != mvc)
+          {
+            return Err(ConsensusErr::MemberMismatch);
+          }
+        }
       }
     }
 

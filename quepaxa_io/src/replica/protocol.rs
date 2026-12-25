@@ -8,7 +8,7 @@ use super::{
   types::{Action, MAX_PIPELINE_GAP, ReconfigStage, RegisterEntry, StepBuf},
 };
 use crate::{
-  config::ConfigCmd,
+  config::{ConfigCmd, VoterConfig},
   durable::{PersistMode, PersistRecord},
   error::{ConsensusErr, ConsensusResult},
   msg::{Envelope, Msg},
@@ -21,6 +21,25 @@ const MAX_CATCHUP_REPLY_BYTES: usize = 256 * 1024;
 const MAX_CATCHUP_REPLY_ENTRIES: usize = 256;
 
 impl Replica {
+  /// Returns the [`ProposerRole`] that `self` would use if proposing at `slot` under `slot_cfg` (`RL4_03`).
+  #[must_use]
+  pub fn slot_proposer_role(&self, slot: Slot, slot_cfg: &VoterConfig) -> ProposerRole {
+    if self.self_id == slot_cfg.preferred_leader()
+      && !self.register_map.contains_key(&slot)
+      && !self.decided_map.contains_key(&slot)
+    {
+      ProposerRole::Leader
+    } else {
+      ProposerRole::Follower
+    }
+  }
+
+  /// Returns the [`ProposerRole`] for `slot` under the governing committed configuration (`RL4_03`).
+  #[must_use]
+  pub fn proposer_role_for_slot(&self, slot: Slot) -> ProposerRole {
+    self.slot_proposer_role(slot, self.config_at(slot))
+  }
+
   pub(super) fn on_propose(
     &mut self,
     payload: Vec<u8>,
@@ -46,11 +65,7 @@ impl Replica {
     let seq = self.next_seq;
     self.next_seq = self.next_seq.saturating_add(1);
     let slot_cfg = self.config_at(slot);
-    let role = if self.self_id == slot_cfg.preferred_leader() {
-      ProposerRole::Leader
-    } else {
-      ProposerRole::Follower
-    };
+    let role = self.slot_proposer_role(slot, slot_cfg);
     let key = ValueKey {
       origin: self.self_id,
       seq,
@@ -460,6 +475,14 @@ impl Replica {
       return;
     }
 
+    if self
+      .register_map
+      .get(&slot)
+      .is_some_and(|e| e.cfg_epoch > req_cfg_epoch)
+    {
+      return;
+    }
+    self.note_known_slot(slot);
     let entry = self
       .register_map
       .entry(slot)
@@ -472,8 +495,6 @@ impl Replica {
         cfg_epoch: req_cfg_epoch,
         register: Register::default(),
       };
-    } else if entry.cfg_epoch > req_cfg_epoch {
-      return;
     }
     let changed = entry.register.record(step, proposal);
     let summary = entry.register.summary();

@@ -1,6 +1,20 @@
-use core::error::Error as StdError;
+use core::{cell::Cell, error::Error as StdError};
 
-use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, HlcErr, HlcTs, MockWallClock};
+use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, HlcErr, HlcTs, WallClock};
+
+struct MockWallClock(Cell<u64>);
+
+impl MockWallClock {
+  const fn new(init_ms: u64) -> Self {
+    Self(Cell::new(init_ms))
+  }
+}
+
+impl WallClock for MockWallClock {
+  fn now_ms(&self) -> u64 {
+    self.0.get()
+  }
+}
 
 fn main() -> Result<(), Box<dyn StdError>> {
   // Create a deterministic HLC backed by MockWallClock.

@@ -1,18 +1,33 @@
-use core::{error::Error as StdError, hint::black_box};
+use core::{cell::Cell, error::Error as StdError, hint::black_box};
 use std::time::{Duration, Instant};
 
-use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, HlcTs, MockWallClock, SysWallClock, WallClock};
+use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, HlcTs, SysWallClock, WallClock};
 
 const SAMPLE_COUNT: usize = 15;
 const WARMUP_DUR: Duration = Duration::from_millis(20);
 const SAMPLE_TARGET_DUR: Duration = Duration::from_millis(12);
+
+struct MockWallClock(Cell<u64>);
+
+impl MockWallClock {
+  const fn new(init_ms: u64) -> Self {
+    Self(Cell::new(init_ms))
+  }
+}
+
+impl WallClock for MockWallClock {
+  #[inline]
+  fn now_ms(&self) -> u64 {
+    self.0.get()
+  }
+}
 
 struct AdvancingMock(MockWallClock);
 
 impl WallClock for AdvancingMock {
   #[inline]
   fn now_ms(&self) -> u64 {
-    self.0.advance_ms(1);
+    self.0.0.set(self.0.0.get().saturating_add(1));
     self.0.now_ms()
   }
 }
