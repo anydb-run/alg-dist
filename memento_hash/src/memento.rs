@@ -8,7 +8,6 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::error::{Error, Result};
 
-const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const JUMP_MULT: u64 = 2_862_933_555_777_941_757;
 const FLAT_REPLACER_LIMIT: u32 = 8192;
 
@@ -18,38 +17,25 @@ struct Entry {
   prev_removed: u32,
 }
 
-/// Avalanche finalizer producing well-distributed 64-bit hashes.
-#[inline]
-fn fmix64(mut x: u64) -> u64 {
-  x ^= x >> 30;
-  x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-  x ^= x >> 27;
-  x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
-  x ^ (x >> 31)
-}
-
-/// Deterministic seeded 64-bit mix for an integer key.
-#[inline]
-fn mix_u64(key: u64, seed: u64) -> u64 {
-  fmix64(key.wrapping_add(seed.wrapping_mul(SPLITMIX_GAMMA)))
-}
-
 /// Deterministic cross-platform seeded 64-bit hash over arbitrary bytes.
 #[inline]
 pub fn hash64(key: &[u8], seed: u64) -> u64 {
-  let mut h = seed.wrapping_add((key.len() as u64).wrapping_mul(SPLITMIX_GAMMA));
-  let (chunks, tail) = key.as_chunks::<8>();
-  for chunk in chunks {
-    let word = u64::from_le_bytes(*chunk);
-    h = fmix64(h ^ word.wrapping_mul(SPLITMIX_GAMMA));
+  ihash::seed::hash64(key, seed)
+}
+
+#[inline(always)]
+fn resolve_with(mut b: u32, key_u64: u64, replacer_of: impl Fn(u32) -> Option<u32>) -> u32 {
+  while let Some(replacer) = replacer_of(b) {
+    let h = ihash::seed::hash64(&key_u64.to_le_bytes(), u64::from(b).wrapping_add(1));
+    b = (h % u64::from(replacer)) as u32;
+    while let Some(next_r) = replacer_of(b) {
+      if next_r < replacer {
+        break;
+      }
+      b = next_r;
+    }
   }
-  if !tail.is_empty() {
-    let mut last = [0u8; 8];
-    last[..tail.len()].copy_from_slice(tail);
-    let word = u64::from_le_bytes(last);
-    h = fmix64(h ^ word.wrapping_mul(0x94D0_49BB_1331_11EB));
-  }
-  fmix64(h)
+  b
 }
 
 /// Jump consistent hash mapping `key` into `[0, n_bin)`.
@@ -84,7 +70,7 @@ pub fn jump_hash(key: u64, n_bin: u32) -> Result<u32> {
 /// Maps arbitrary byte `key` into `[0, n_bin)` using deterministic hashing and JumpHash.
 #[inline]
 pub fn bucket_in(key: &[u8], n_bin: u32) -> Result<u32> {
-  jump_hash(hash64(key, 0), n_bin)
+  jump_hash(ihash::hash64(key), n_bin)
 }
 
 /// Exported replacement-chain entry for a single removed bucket.
@@ -251,34 +237,15 @@ impl MementoHash {
   /// Resolves a 64-bit key to an active bucket index.
   #[inline]
   pub fn bucket_u64(&self, key_u64: u64) -> u32 {
-    let mut b = jump_hash_unchecked(key_u64, self.b_array_size);
+    let b = jump_hash_unchecked(key_u64, self.b_array_size);
     if self.memento.is_empty() {
       return b;
     }
     if !self.flat_replacer.is_empty() {
-      while let Some(replacer) = self.replacer_flat(b) {
-        let h = mix_u64(key_u64, u64::from(b).wrapping_add(1));
-        b = (h % u64::from(replacer)) as u32;
-        while let Some(next_r) = self.replacer_flat(b) {
-          if next_r < replacer {
-            break;
-          }
-          b = next_r;
-        }
-      }
-      return b;
+      resolve_with(b, key_u64, |slot| self.replacer_flat(slot))
+    } else {
+      resolve_with(b, key_u64, |slot| self.replacer_map(slot))
     }
-    while let Some(replacer) = self.replacer_map(b) {
-      let h = mix_u64(key_u64, u64::from(b).wrapping_add(1));
-      b = (h % u64::from(replacer)) as u32;
-      while let Some(next_r) = self.replacer_map(b) {
-        if next_r < replacer {
-          break;
-        }
-        b = next_r;
-      }
-    }
-    b
   }
 
   /// Exports the exact b-array size, LIFO removal head, and replacement chain.
@@ -381,6 +348,6 @@ impl MementoHash {
   /// Resolves an arbitrary byte key to an active bucket index.
   #[inline]
   pub fn bucket(&self, key: &[u8]) -> u32 {
-    self.bucket_u64(hash64(key, 0))
+    self.bucket_u64(ihash::hash64(key))
   }
 }

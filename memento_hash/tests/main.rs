@@ -4,7 +4,7 @@ use aok::{OK, Void};
 use ihash::{HashMap, HashMapExt};
 use memento_hash::{
   Error, MementoEntry, MementoHash, MementoSnapshot, NodeId, NodeRing, NodeRingSnapshot, ShardId,
-  bucket_in, jump_hash,
+  bucket_in, hash64, jump_hash,
 };
 
 #[test]
@@ -409,4 +409,106 @@ fn snapshot_validation_rejects_corrupt_states() {
     NodeRing::from_snapshot(&rm_some).unwrap_err(),
     Error::InvalidSnapshotSlot(1)
   );
+}
+
+#[test]
+fn hash64_delegates_to_ihash_and_matches_bucket_entry_points() -> Void {
+  let mut churned = MementoHash::new(64)?;
+  churned.remove_bucket(7)?;
+  churned.remove_bucket(19)?;
+  churned.remove_bucket(41)?;
+
+  let payload: Vec<u8> = (0..512).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+  for len in [0usize, 1, 7, 8, 15, 16, 17, 64, 128, 257, 512] {
+    let key = &payload[..len];
+    let h0 = hash64(key, 0);
+    assert_eq!(h0, ihash::hash64(key));
+    assert_eq!(h0, ihash::seed::hash64(key, 0));
+    assert_eq!(bucket_in(key, 64)?, jump_hash(h0, 64)?);
+    assert_eq!(churned.bucket(key), churned.bucket_u64(h0));
+
+    let h1 = hash64(key, 1);
+    let h2 = hash64(key, 0x9E37_79B9_7F4A_7C15);
+    assert_eq!(h1, ihash::seed::hash64(key, 1));
+    assert_eq!(h2, ihash::seed::hash64(key, 0x9E37_79B9_7F4A_7C15));
+    assert_ne!(h0, h1);
+    assert_ne!(h1, h2);
+  }
+  OK
+}
+
+fn reference_resolve_snapshot(snap: &MementoSnapshot, key_u64: u64) -> Result<u32, Error> {
+  let mut rep_map: HashMap<u32, u32> = HashMap::with_capacity(snap.removed_li.len());
+  for entry in &snap.removed_li {
+    rep_map.insert(entry.bucket, entry.replacer);
+  }
+  let mut b = jump_hash(key_u64, snap.b_array_size)?;
+  while let Some(&replacer) = rep_map.get(&b) {
+    let h = ihash::seed::hash64(&key_u64.to_le_bytes(), u64::from(b).wrapping_add(1));
+    b = (h % u64::from(replacer)) as u32;
+    while let Some(&next_r) = rep_map.get(&b) {
+      if next_r < replacer {
+        break;
+      }
+      b = next_r;
+    }
+  }
+  Ok(b)
+}
+
+#[test]
+fn flat_replacer_and_map_modes_match_snapshot_chain_across_8192_boundary() -> Void {
+  // Construct flat_replacer mode at the 8192 limit with multi-hop interior removals.
+  let mut flat_engine = MementoHash::new(8192)?;
+  for b in [100u32, 8191, 8190, 4096, 101, 102, 2048, 8189] {
+    flat_engine.remove_bucket(b)?;
+  }
+  assert_eq!(flat_engine.capacity_len(), 8192);
+  let flat_snap = flat_engine.snapshot();
+  let flat_restored = MementoHash::from_snapshot(&flat_snap)?;
+
+  let mut removed_hits = 0usize;
+  for i in 0..20_000u64 {
+    let k = ihash::seed::hash64(&i.to_le_bytes(), 0x4242);
+    let initial = jump_hash(k, 8192)?;
+    if !flat_engine.is_active(initial) {
+      removed_hits += 1;
+    }
+    let expected = reference_resolve_snapshot(&flat_snap, k)?;
+    assert_eq!(flat_engine.bucket_u64(k), expected);
+    assert_eq!(flat_restored.bucket_u64(k), expected);
+    assert!(flat_engine.is_active(expected));
+  }
+  assert!(removed_hits > 0);
+
+  // Restore all removed buckets, then cross > 8192 into HashMap fallback mode.
+  for _ in 0..8 {
+    flat_engine.add_bucket()?;
+  }
+  assert_eq!(flat_engine.active_len(), 8192);
+  assert_eq!(flat_engine.add_bucket()?, 8192);
+  assert_eq!(flat_engine.capacity_len(), 8193);
+
+  let mut map_engine = flat_engine;
+  for b in [100u32, 8192, 8191, 4096, 101, 102, 2048] {
+    map_engine.remove_bucket(b)?;
+  }
+  assert_eq!(map_engine.capacity_len(), 8193);
+  let map_snap = map_engine.snapshot();
+  let map_restored = MementoHash::from_snapshot(&map_snap)?;
+
+  let mut map_removed_hits = 0usize;
+  for i in 0..20_000u64 {
+    let k = ihash::seed::hash64(&i.to_le_bytes(), 0x4242);
+    let initial = jump_hash(k, 8193)?;
+    if !map_engine.is_active(initial) {
+      map_removed_hits += 1;
+    }
+    let expected = reference_resolve_snapshot(&map_snap, k)?;
+    assert_eq!(map_engine.bucket_u64(k), expected);
+    assert_eq!(map_restored.bucket_u64(k), expected);
+    assert!(map_engine.is_active(expected));
+  }
+  assert!(map_removed_hits > 0);
+  OK
 }
