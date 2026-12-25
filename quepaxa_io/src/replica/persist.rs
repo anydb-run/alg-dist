@@ -67,6 +67,12 @@ impl Replica {
                   return;
                 }
               }
+            } else if ConfigCmd::is_noop_payload(&payload) {
+              self.durable_next_commit_slot =
+                self.durable_next_commit_slot.max(slot.0.saturating_add(1));
+              if self.snap_through.is_none_or(|s| slot > s) {
+                out.push(Action::Skip { slot });
+              }
             } else {
               self.durable_next_commit_slot =
                 self.durable_next_commit_slot.max(slot.0.saturating_add(1));

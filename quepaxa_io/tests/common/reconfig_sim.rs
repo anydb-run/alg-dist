@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
 use quepaxa_io::{
-  Action, ConsensusCfg, Envelope, Input, PersistMode, PersistRecord, Replica, Slot,
+  Action, ConfigCmd, ConsensusCfg, Envelope, Input, PersistMode, PersistRecord, Replica, Slot,
 };
 
 pub fn cfg_for(id: NodeId, member_li: &[NodeId]) -> ConsensusCfg {
@@ -115,6 +115,15 @@ impl ReconfigSim {
         Action::Commit { slot, payload, .. } => {
           let set = self.decided_by_slot.entry(slot).or_default();
           set.insert(payload);
+          assert!(
+            set.len() <= 1,
+            "split brain at {slot}: {} distinct decisions",
+            set.len()
+          );
+        }
+        Action::Skip { slot } => {
+          let set = self.decided_by_slot.entry(slot).or_default();
+          set.insert(ConfigCmd::encode_noop());
           assert!(
             set.len() <= 1,
             "split brain at {slot}: {} distinct decisions",

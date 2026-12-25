@@ -140,7 +140,8 @@ impl CrashCluster {
         }
         Action::Send(env) => self.queue.push_back(env),
         Action::Commit { slot, payload, .. } => self.record_commit(node, slot, payload),
-        Action::SnapshotInstalled(_)
+        Action::Skip { .. }
+        | Action::SnapshotInstalled(_)
         | Action::ConfigChanged(_)
         | Action::Dropped { .. }
         | Action::NeedSnapshot { .. } => {}

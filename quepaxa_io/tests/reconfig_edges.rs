@@ -73,6 +73,7 @@ impl EdgeCluster {
             .push((key, slot, reason));
         }
         Action::Commit { .. }
+        | Action::Skip { .. }
         | Action::SnapshotInstalled(_)
         | Action::ConfigChanged(_)
         | Action::NeedSnapshot { .. } => {}

@@ -102,10 +102,10 @@ impl SimCluster {
         Action::Commit { slot, payload, .. } => {
           self.log_map.entry(node).or_default().push((slot, payload));
         }
+        Action::Skip { .. } | Action::ConfigChanged(_) => {}
         Action::SnapshotInstalled(snap) => {
           self.installed_snap_map.entry(node).or_default().push(snap);
         }
-        Action::ConfigChanged(_) => {}
         Action::Dropped { key, slot, reason } => {
           self
             .dropped_map

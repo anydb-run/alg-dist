@@ -87,6 +87,11 @@ pub enum Action {
     /// Agreed command payload.
     payload: Vec<u8>,
   },
+  /// Advance past an internal gap-fill noop slot without emitting an application payload.
+  Skip {
+    /// Skipped slot index.
+    slot: Slot,
+  },
   /// Installed peer snapshot reached durable storage and replaced local state through `through_slot`.
   SnapshotInstalled(Snapshot),
   /// Committed voter configuration transitioned at `effective_slot`.

@@ -32,7 +32,8 @@ fn apply_actions(
       }
       Action::Send(env) => queue.push_back(env),
       Action::Commit { slot, payload, .. } => commit_li.push((node, slot, payload)),
-      Action::SnapshotInstalled(_)
+      Action::Skip { .. }
+      | Action::SnapshotInstalled(_)
       | Action::ConfigChanged(_)
       | Action::Dropped { .. }
       | Action::NeedSnapshot { .. } => {}

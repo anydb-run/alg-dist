@@ -12,6 +12,7 @@ use crate::{
 const CFG_MAGIC: [u8; 8] = *b"\0QPXCFG1";
 const KIND_JOINT: u8 = 1;
 const KIND_FINALIZE: u8 = 2;
+const KIND_NOOP: u8 = 3;
 
 /// Committed voting phase of the witness group.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +220,36 @@ impl ConfigCmd {
   #[must_use]
   pub fn is_config_payload(raw: &[u8]) -> bool {
     Self::decode(raw).is_some()
+  }
+
+  /// Encodes an internal gap-fill noop control frame using the consensus magic and CRC32 checksum.
+  #[must_use]
+  pub fn encode_noop() -> Vec<u8> {
+    let mut buf = Vec::with_capacity(CFG_MAGIC.len() + 1 + 4);
+    buf.extend_from_slice(&CFG_MAGIC);
+    buf.push(KIND_NOOP);
+    let checksum = crc32(&buf);
+    buf.extend_from_slice(&checksum.to_le_bytes());
+    buf
+  }
+
+  /// Returns `true` when `raw` is a valid CRC32-verified internal gap-fill noop control frame.
+  #[must_use]
+  pub fn is_noop_payload(raw: &[u8]) -> bool {
+    let body_end = CFG_MAGIC.len() + 1;
+    if raw.len() != body_end + 4 {
+      return false;
+    }
+    if raw[..CFG_MAGIC.len()] != CFG_MAGIC || raw[CFG_MAGIC.len()] != KIND_NOOP {
+      return false;
+    }
+    let want_crc = u32::from_le_bytes([
+      raw[body_end],
+      raw[body_end + 1],
+      raw[body_end + 2],
+      raw[body_end + 3],
+    ]);
+    crc32(&raw[..body_end]) == want_crc
   }
 
   /// Converts this decided command into the [`VoterConfig`] taking effect at `effective_slot`.
