@@ -164,6 +164,12 @@ impl Replica {
         if !is_valid_snap_cfg(&svc, through) {
           return Err(ConsensusErr::CorruptSnapshot);
         }
+        if let Some(mvc) = &meta_voter_cfg
+          && is_valid_snap_cfg(mvc, through)
+          && mvc.cfg_epoch > svc.cfg_epoch
+        {
+          return Err(ConsensusErr::CorruptSnapshot);
+        }
         self.install_committed_cfg(svc);
       } else if let Some(mvc) = &meta_voter_cfg {
         if is_valid_snap_cfg(mvc, through) {

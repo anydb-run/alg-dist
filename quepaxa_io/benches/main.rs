@@ -185,7 +185,8 @@ fn bench_cluster_commit(
           }
           Action::Send(env) => queue.push_back(env),
           Action::Commit { .. } => commit_count += 1,
-          Action::SnapshotInstalled(_)
+          Action::Skip { .. }
+          | Action::SnapshotInstalled(_)
           | Action::ConfigChanged(_)
           | Action::Dropped { .. }
           | Action::NeedSnapshot { .. } => {}
@@ -213,7 +214,8 @@ fn bench_cluster_commit(
             }
             Action::Send(next) => queue.push_back(next),
             Action::Commit { .. } => commit_count += 1,
-            Action::SnapshotInstalled(_)
+            Action::Skip { .. }
+            | Action::SnapshotInstalled(_)
             | Action::ConfigChanged(_)
             | Action::Dropped { .. }
             | Action::NeedSnapshot { .. } => {}

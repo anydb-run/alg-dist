@@ -150,6 +150,26 @@ impl SlotProposer {
     value: Proposal,
     rng: &mut PriorityRng,
   ) -> ConsensusResult<Self> {
+    Self::new_with_epoch_at_step(spec, cfg_epoch, FIRST_STEP, role, value, rng)
+  }
+
+  /// Creates a proposer tagged with `cfg_epoch` starting at `start_step`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ConsensusErr::InvalidMemberSet`] when the combined voter union is empty or exceeds 64 members,
+  /// or [`ConsensusErr::InvalidConfig`] when `start_step` is outside `[FIRST_STEP, MAX_STEP]`.
+  pub(crate) fn new_with_epoch_at_step(
+    spec: impl Into<QuorumSpec>,
+    cfg_epoch: u64,
+    start_step: Step,
+    role: ProposerRole,
+    value: Proposal,
+    rng: &mut PriorityRng,
+  ) -> ConsensusResult<Self> {
+    if !(FIRST_STEP..=MAX_STEP).contains(&start_step) {
+      return Err(ConsensusErr::InvalidConfig);
+    }
     let spec = spec.into();
     let (all_peers, old_quorum, new_quorum, old_mask, new_mask) = match spec {
       QuorumSpec::Single(peer_li) => {
@@ -200,7 +220,7 @@ impl SlotProposer {
       new_mask,
       new_quorum,
       role,
-      step: FIRST_STEP,
+      step: start_step,
       own_key,
       working,
       reply_mask: 0,

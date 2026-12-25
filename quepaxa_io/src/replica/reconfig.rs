@@ -4,14 +4,14 @@ use memento_hash::NodeId;
 
 use super::{
   Replica,
-  types::{Action, MAX_PIPELINE_GAP, PendingReconfig, ReconfigStage, StepBuf},
+  types::{Action, PendingReconfig, ReconfigStage, StepBuf},
 };
 use crate::{
   config::{ConfigCmd, VoterConfig, VoterPhase, normalize_voter_li},
   durable::PersistRecord,
   error::{ConsensusErr, ConsensusResult},
   msg::{Envelope, Msg},
-  proposal::{Proposal, Slot, ValueKey},
+  proposal::{FIRST_STEP, Proposal, Slot, Step, ValueKey},
   proposer::{ProposerRole, QuorumSpec, SlotProposer},
 };
 
@@ -295,7 +295,7 @@ impl Replica {
     self.has_uncommitted_config_before(Some(slot))
   }
 
-  fn has_uncommitted_config_before(&self, end: Option<Slot>) -> bool {
+  pub(super) fn has_uncommitted_config_before(&self, end: Option<Slot>) -> bool {
     let start = Slot(self.durable_next_commit_slot);
     if let Some(limit) = end
       && limit <= start
@@ -327,13 +327,17 @@ impl Replica {
       .any(|(&s, p)| s >= start && end.is_none_or(|limit| s < limit) && p.is_config_proposal())
   }
 
-  pub(super) fn has_slot_above(&self, slot: Slot) -> bool {
-    let Some(above) = slot.0.checked_add(1).map(Slot) else {
-      return false;
-    };
-    self.decided_map.range(above..).next().is_some()
-      || self.register_map.keys().any(|&s| s > slot)
-      || self.proposer_map.keys().any(|&s| s > slot)
+  pub(super) fn create_slot_proposer(
+    &mut self,
+    slot: Slot,
+    role: ProposerRole,
+    value: Proposal,
+    start_step: Step,
+  ) -> ConsensusResult<SlotProposer> {
+    let slot_cfg = self.config_at(slot);
+    let cfg_epoch = slot_cfg.cfg_epoch;
+    let spec = quorum_spec_for(slot_cfg);
+    SlotProposer::new_with_epoch_at_step(spec, cfg_epoch, start_step, role, value, &mut self.rng)
   }
 
   pub(super) fn validate_incoming_config_cmd(&self, slot: Slot, cmd: &ConfigCmd) -> bool {
@@ -419,8 +423,7 @@ impl Replica {
     self.note_known_slot(slot);
     let seq = self.next_seq;
     self.next_seq = self.next_seq.saturating_add(1);
-    let slot_cfg = self.config_at(slot);
-    let role = self.slot_proposer_role(slot, slot_cfg);
+    let role = self.proposer_role_for_slot(slot);
     let key = ValueKey {
       origin: self.self_id,
       seq,
@@ -430,9 +433,7 @@ impl Replica {
       key,
       payload: cmd.encode(),
     };
-    let spec = quorum_spec_for(slot_cfg);
-    let proposer =
-      SlotProposer::new_with_epoch(spec, slot_cfg.cfg_epoch, role, value, &mut self.rng)?;
+    let proposer = self.create_slot_proposer(slot, role, value, FIRST_STEP)?;
     self.proposer_map.insert(slot, proposer);
     let mut buf = StepBuf::new(self.next_commit_slot);
     buf.dur_rec.push(PersistRecord::Seq {
@@ -441,207 +442,6 @@ impl Replica {
     self.drive_proposer_local(slot, &mut buf);
     self.flush_step_buf(buf, out);
     Ok(slot)
-  }
-
-  pub(super) fn lowest_higher_active_slot(&self, slot: Slot) -> Option<Slot> {
-    let above = slot.0.checked_add(1).map(Slot)?;
-    let dec = self.decided_map.range(above..).next().map(|(&s, _)| s);
-    let reg = self
-      .register_map
-      .keys()
-      .copied()
-      .filter(|&s| s > slot)
-      .min();
-    let prop = self
-      .proposer_map
-      .keys()
-      .copied()
-      .filter(|&s| s > slot)
-      .min();
-    [dec, reg, prop].into_iter().flatten().min()
-  }
-
-  pub(super) fn sanitize_blocked_config_register(&mut self, slot: Slot) -> bool {
-    let Some(entry) = self.register_map.get_mut(&slot) else {
-      return false;
-    };
-    if !entry.register.contains_config() {
-      return false;
-    }
-    let is_cfg = |p: &Proposal| ConfigCmd::is_config_payload(&p.payload);
-    if entry.register.first.as_ref().is_some_and(is_cfg) {
-      entry.register.first = None;
-    }
-    if entry.register.agg.as_ref().is_some_and(is_cfg) {
-      entry.register.agg = None;
-    }
-    if entry.register.prev_agg.as_ref().is_some_and(is_cfg) {
-      entry.register.prev_agg = None;
-    }
-    if entry.register.first.is_none()
-      && entry.register.agg.is_none()
-      && entry.register.prev_agg.is_none()
-    {
-      self.register_map.remove(&slot);
-    }
-    true
-  }
-
-  pub(super) fn abort_blocked_reconfig_proposals(&mut self, out: &mut Vec<Action>) {
-    let Some(reconf) = self.reconfig_state.as_mut() else {
-      return;
-    };
-    let blocked_slot = match reconf.stage {
-      ReconfigStage::JointInFlight { slot } | ReconfigStage::FinalizeInFlight { slot } => slot,
-      ReconfigStage::WaitingCatchup => return,
-    };
-    if self.decided_map.contains_key(&blocked_slot) || !self.has_slot_above(blocked_slot) {
-      return;
-    }
-    self.proposer_map.remove(&blocked_slot);
-    let _ = self.sanitize_blocked_config_register(blocked_slot);
-    let effective_slot = self.committed_cfg.effective_slot;
-    if let Some(reconf) = &mut self.reconfig_state {
-      match reconf.stage {
-        ReconfigStage::JointInFlight { .. } => {
-          reconf.stage = ReconfigStage::WaitingCatchup;
-          reconf.drain_deadline_tick = None;
-        }
-        ReconfigStage::FinalizeInFlight { .. } => {
-          if reconf.auto_finalize {
-            reconf.stage = ReconfigStage::JointInFlight {
-              slot: effective_slot,
-            };
-            reconf.drain_deadline_tick = None;
-          } else {
-            self.reconfig_state = None;
-          }
-        }
-        ReconfigStage::WaitingCatchup => {}
-      }
-    }
-    self.drive_gap_slot(blocked_slot, out);
-  }
-
-  pub(super) fn send_higher_slot_hint(&mut self, from: NodeId, slot: Slot, out: &mut Vec<Action>) {
-    let next = Slot(slot.0.saturating_add(1));
-    let has_decided_above = self.decided_map.range(next..).next().is_some()
-      || self.snap_through.is_some_and(|s| s >= next);
-    if has_decided_above {
-      self.on_catch_up_req(from, next, out);
-    } else if let Some(hi) = self.lowest_higher_active_slot(slot) {
-      self.drive_gap_slot(hi, out);
-      if !self.unpersisted_slots.contains_key(&hi)
-        && let Some(proposer) = self.proposer_map.get(&hi)
-        && let Some(req) = proposer.request_for(from)
-      {
-        out.push(Action::Send(Envelope {
-          from: self.self_id,
-          to: from,
-          msg: Msg::RecordReq {
-            slot: hi,
-            step: proposer.step(),
-            cfg_epoch: proposer.cfg_epoch(),
-            proposal: req,
-          },
-        }));
-      }
-    }
-  }
-
-  pub(super) fn drive_gap_slot(&mut self, slot: Slot, out: &mut Vec<Action>) {
-    if self.fenced
-      || !self.committed_cfg.is_voter(self.self_id)
-      || slot.0 < self.next_commit_slot
-      || self.snap_through.is_some_and(|s| slot <= s)
-      || self.decided_map.contains_key(&slot)
-      || self.proposer_map.contains_key(&slot)
-      || self.unpersisted_slots.contains_key(&slot)
-      || self.uncommitted_config_slot_below(slot)
-    {
-      return;
-    }
-    let (slot_cfg_epoch, spec) = {
-      let slot_cfg = self.config_at(slot);
-      (slot_cfg.cfg_epoch, quorum_spec_for(slot_cfg))
-    };
-    let existing_non_cfg = self.register_map.get(&slot).and_then(|e| {
-      [&e.register.agg, &e.register.first, &e.register.prev_agg]
-        .into_iter()
-        .flatten()
-        .find(|p| !ConfigCmd::is_config_payload(&p.payload))
-        .cloned()
-    });
-    let mut buf = StepBuf::new(self.next_commit_slot);
-    let value = if let Some(prop) = existing_non_cfg {
-      Proposal {
-        priority: 0,
-        key: prop.key,
-        payload: prop.payload,
-      }
-    } else {
-      let seq = self.next_seq;
-      self.next_seq = self.next_seq.saturating_add(1);
-      buf.dur_rec.push(PersistRecord::Seq {
-        next_seq: self.next_seq,
-      });
-      Proposal {
-        priority: 0,
-        key: ValueKey {
-          origin: self.self_id,
-          seq,
-        },
-        payload: Vec::new(),
-      }
-    };
-    let Ok(proposer) = SlotProposer::new_with_epoch(
-      spec,
-      slot_cfg_epoch,
-      ProposerRole::Follower,
-      value,
-      &mut self.rng,
-    ) else {
-      return;
-    };
-    self.proposer_map.insert(slot, proposer);
-    self.gap_first_seen.remove(&slot);
-    self.drive_proposer_local(slot, &mut buf);
-    self.flush_step_buf(buf, out);
-  }
-
-  pub(super) fn drive_stalled_gaps(&mut self, out: &mut Vec<Action>) {
-    if self.fenced || !self.committed_cfg.is_voter(self.self_id) {
-      return;
-    }
-    let Some(max_k) = self.max_known_slot else {
-      return;
-    };
-    if max_k < self.next_commit_slot {
-      return;
-    }
-    let upper = max_k.min(self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP));
-    let stall_ticks = self.retransmit_tick.saturating_mul(2);
-    let mut to_drive = Vec::new();
-    for raw in self.next_commit_slot..=upper {
-      let s = Slot(raw);
-      if self.decided_map.contains_key(&s)
-        || self.proposer_map.contains_key(&s)
-        || self.unpersisted_slots.contains_key(&s)
-      {
-        self.gap_first_seen.remove(&s);
-        continue;
-      }
-      if !(self.register_map.contains_key(&s) || self.has_slot_above(s)) {
-        continue;
-      }
-      let first_tick = *self.gap_first_seen.entry(s).or_insert(self.tick_now);
-      if self.tick_now.saturating_sub(first_tick) > stall_ticks {
-        to_drive.push(s);
-      }
-    }
-    for s in to_drive {
-      self.drive_gap_slot(s, out);
-    }
   }
 
   pub(super) fn apply_committed_config_cmd(

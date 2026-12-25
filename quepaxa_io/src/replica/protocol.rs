@@ -4,7 +4,7 @@ use memento_hash::NodeId;
 
 use super::{
   Replica,
-  reconfig::quorum_spec_for,
+  gap::next_phase0_step,
   types::{Action, MAX_PIPELINE_GAP, ReconfigStage, RegisterEntry, StepBuf},
 };
 use crate::{
@@ -54,7 +54,7 @@ impl Replica {
         max: self.max_payload_byte,
       });
     }
-    if ConfigCmd::is_config_payload(&payload) {
+    if ConfigCmd::is_config_payload(&payload) || ConfigCmd::is_noop_payload(&payload) {
       return Err(ConsensusErr::InvalidConfig);
     }
     if self.has_uncommitted_config() || self.is_reconfig_draining() {
@@ -64,8 +64,7 @@ impl Replica {
     self.note_known_slot(slot);
     let seq = self.next_seq;
     self.next_seq = self.next_seq.saturating_add(1);
-    let slot_cfg = self.config_at(slot);
-    let role = self.slot_proposer_role(slot, slot_cfg);
+    let role = self.proposer_role_for_slot(slot);
     let key = ValueKey {
       origin: self.self_id,
       seq,
@@ -75,9 +74,7 @@ impl Replica {
       key,
       payload,
     };
-    let spec = quorum_spec_for(slot_cfg);
-    let proposer =
-      SlotProposer::new_with_epoch(spec, slot_cfg.cfg_epoch, role, value, &mut self.rng)?;
+    let proposer = self.create_slot_proposer(slot, role, value, FIRST_STEP)?;
     self.proposer_map.insert(slot, proposer);
     self.live_proposals.insert(key, Some(slot));
     let mut buf = StepBuf::new(self.next_commit_slot);
@@ -397,6 +394,13 @@ impl Replica {
         }
         self.try_drive_reconfig(out);
       }
+      Msg::HigherSlotReject {
+        rejected_slot,
+        higher_slot,
+        cfg_epoch,
+      } => {
+        self.on_higher_slot_reject(env.from, rejected_slot, higher_slot, cfg_epoch, out);
+      }
     }
   }
 
@@ -483,7 +487,7 @@ impl Replica {
     }
     if let Some(cmd) = ConfigCmd::decode(&proposal.payload) {
       if self.has_slot_above(slot) {
-        self.send_higher_slot_hint(from, slot, out);
+        self.send_higher_slot_hint(from, slot, req_cfg_epoch, out);
         self.drive_gap_slot(slot, out);
         return;
       }
@@ -579,23 +583,42 @@ impl Replica {
     if !slot_cfg.is_voter(from) || req_cfg_epoch != slot_cfg.cfg_epoch {
       return;
     }
-    if (reply
+    let (is_cfg_prop, cur_step) = match self.proposer_map.get(&slot) {
+      Some(p) if p.cfg_epoch() == req_cfg_epoch => (p.is_config_proposal(), p.step()),
+      _ => return,
+    };
+    let reply_has_cfg = reply
       .first
       .as_ref()
       .is_some_and(|p| ConfigCmd::is_config_payload(&p.payload))
       || reply
         .prev_agg
         .as_ref()
-        .is_some_and(|p| ConfigCmd::is_config_payload(&p.payload)))
-      && self.has_slot_above(slot)
-    {
-      self.send_higher_slot_hint(from, slot, out);
+        .is_some_and(|p| ConfigCmd::is_config_payload(&p.payload));
+    if reply_has_cfg && !is_cfg_prop && self.has_slot_above(slot) {
+      let bump_from = reply.step.max(cur_step);
+      if self.has_decided_above(slot) {
+        self.on_catch_up_req(from, Slot(slot.0.saturating_add(1)), out);
+        self.proposer_map.remove(&slot);
+        self.drive_gap_slot_from_step(slot, Some(next_phase0_step(bump_from)), out);
+      } else if let Some(hi) = self.lowest_higher_active_slot(slot) {
+        self.proposer_map.remove(&slot);
+        out.push(Action::Send(Envelope {
+          from: self.self_id,
+          to: from,
+          msg: Msg::HigherSlotReject {
+            rejected_slot: slot,
+            higher_slot: hi,
+            cfg_epoch: req_cfg_epoch,
+          },
+        }));
+      }
       return;
     }
-    let progress = match self.proposer_map.get_mut(&slot) {
-      Some(p) if p.cfg_epoch() == req_cfg_epoch => p.on_reply(from, reply, &mut self.rng),
-      _ => return,
+    let Some(proposer) = self.proposer_map.get_mut(&slot) else {
+      return;
     };
+    let progress = proposer.on_reply(from, reply, &mut self.rng);
     let mut buf = StepBuf::new(self.next_commit_slot);
     match progress {
       Progress::Waiting => {}

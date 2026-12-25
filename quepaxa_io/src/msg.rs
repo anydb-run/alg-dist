@@ -58,6 +58,15 @@ pub enum Msg {
     /// Highest contiguously committed slot, if any.
     committed_slot: Option<Slot>,
   },
+  /// Explicit rejection of a configuration proposal at `rejected_slot` due to active `higher_slot`.
+  HigherSlotReject {
+    /// Configuration proposal slot rejected by the peer.
+    rejected_slot: Slot,
+    /// Active slot above `rejected_slot` observed on the sender.
+    higher_slot: Slot,
+    /// Voter configuration epoch governing `rejected_slot`.
+    cfg_epoch: u64,
+  },
 }
 
 /// Addressed consensus message produced or consumed by [`crate::Replica`].
