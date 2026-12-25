@@ -17,7 +17,7 @@ pub use slot::{Phase, SlotSnap};
 pub use slot_set::SlotSet;
 
 /// Default maximum global concurrency cap (probing always starts from 1 per slot).
-pub const DEFAULT_MAX: NonZeroU16 = NonZeroU16::new(4096).unwrap();
+pub const DEFAULT_MAX: NonZeroU16 = NonZeroU16::MIN.saturating_add(4095);
 
 /// Tuning configuration for [`Hub`].
 #[derive(Debug, Clone, Copy)]
