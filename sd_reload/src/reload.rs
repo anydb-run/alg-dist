@@ -10,6 +10,8 @@ use crate::{
   signal::Signal,
   socket::ListenFd,
 };
+#[cfg(target_os = "linux")]
+use crate::{exec, notify, signal, socket};
 
 /// Cross-platform lifecycle and graceful reload interface.
 ///
@@ -96,47 +98,47 @@ pub struct LinuxReload;
 #[cfg(target_os = "linux")]
 impl GracefulReload for LinuxReload {
   fn install_signals(&self) -> Result<()> {
-    crate::signal::install()
+    signal::install()
   }
 
   fn poll_signal(&self) -> Option<Signal> {
-    crate::signal::poll()
+    signal::poll()
   }
 
   fn take_signal(&self) -> Option<Signal> {
-    crate::signal::take()
+    signal::take()
   }
 
   fn clear_signal(&self) {
-    crate::signal::clear();
+    signal::clear();
   }
 
   fn notify_ready(&self) -> Result<bool> {
-    crate::notify::notify_ready()
+    notify::notify_ready()
   }
 
   fn notify_reloading(&self) -> Result<bool> {
-    crate::notify::notify_reloading()
+    notify::notify_reloading()
   }
 
   fn notify_stopping(&self) -> Result<bool> {
-    crate::notify::notify_stopping()
+    notify::notify_stopping()
   }
 
   fn notify_status(&self, text: &str) -> Result<bool> {
-    crate::notify::notify_status(text)
+    notify::notify_status(text)
   }
 
   fn notify_watchdog(&self) -> Result<bool> {
-    crate::notify::notify_watchdog()
+    notify::notify_watchdog()
   }
 
   fn listen_fd_li(&self) -> Vec<ListenFd> {
-    crate::socket::listen_fd_li()
+    socket::listen_fd_li()
   }
 
   fn reexec(&self, bin_path: &Path, arg_li: &[OsString]) -> Result<()> {
-    crate::exec::reexec(bin_path, arg_li)
+    exec::reexec(bin_path, arg_li)
   }
 }
 

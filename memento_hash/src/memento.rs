@@ -4,7 +4,7 @@
 //! buckets via a minimal replacement table supporting LIFO restoration.
 
 use icode::{Decode, Encode};
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, seed};
 
 use crate::error::{Error, Result};
 
@@ -20,13 +20,13 @@ struct Entry {
 /// Deterministic cross-platform seeded 64-bit hash over arbitrary bytes.
 #[inline]
 pub fn hash64(key: &[u8], seed: u64) -> u64 {
-  ihash::seed::hash64(key, seed)
+  seed::hash64(key, seed)
 }
 
 #[inline(always)]
 fn resolve_with(mut b: u32, key_u64: u64, replacer_of: impl Fn(u32) -> Option<u32>) -> u32 {
   while let Some(replacer) = replacer_of(b) {
-    let h = ihash::seed::hash64(&key_u64.to_le_bytes(), u64::from(b).wrapping_add(1));
+    let h = seed::hash64(&key_u64.to_le_bytes(), u64::from(b).wrapping_add(1));
     b = (h % u64::from(replacer)) as u32;
     while let Some(next_r) = replacer_of(b) {
       if next_r < replacer {

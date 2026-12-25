@@ -1,7 +1,7 @@
 use core::mem::size_of;
 
 use aok::{OK, Void};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, seed};
 use memento_hash::{
   Error, MementoEntry, MementoHash, MementoSnapshot, NodeId, NodeRing, NodeRingSnapshot, ShardId,
   bucket_in, hash64, jump_hash,
@@ -423,14 +423,14 @@ fn hash64_delegates_to_ihash_and_matches_bucket_entry_points() -> Void {
     let key = &payload[..len];
     let h0 = hash64(key, 0);
     assert_eq!(h0, ihash::hash64(key));
-    assert_eq!(h0, ihash::seed::hash64(key, 0));
+    assert_eq!(h0, seed::hash64(key, 0));
     assert_eq!(bucket_in(key, 64)?, jump_hash(h0, 64)?);
     assert_eq!(churned.bucket(key), churned.bucket_u64(h0));
 
     let h1 = hash64(key, 1);
     let h2 = hash64(key, 0x9E37_79B9_7F4A_7C15);
-    assert_eq!(h1, ihash::seed::hash64(key, 1));
-    assert_eq!(h2, ihash::seed::hash64(key, 0x9E37_79B9_7F4A_7C15));
+    assert_eq!(h1, seed::hash64(key, 1));
+    assert_eq!(h2, seed::hash64(key, 0x9E37_79B9_7F4A_7C15));
     assert_ne!(h0, h1);
     assert_ne!(h1, h2);
   }
@@ -444,7 +444,7 @@ fn reference_resolve_snapshot(snap: &MementoSnapshot, key_u64: u64) -> Result<u3
   }
   let mut b = jump_hash(key_u64, snap.b_array_size)?;
   while let Some(&replacer) = rep_map.get(&b) {
-    let h = ihash::seed::hash64(&key_u64.to_le_bytes(), u64::from(b).wrapping_add(1));
+    let h = seed::hash64(&key_u64.to_le_bytes(), u64::from(b).wrapping_add(1));
     b = (h % u64::from(replacer)) as u32;
     while let Some(&next_r) = rep_map.get(&b) {
       if next_r < replacer {
@@ -469,7 +469,7 @@ fn flat_replacer_and_map_modes_match_snapshot_chain_across_8192_boundary() -> Vo
 
   let mut removed_hits = 0usize;
   for i in 0..20_000u64 {
-    let k = ihash::seed::hash64(&i.to_le_bytes(), 0x4242);
+    let k = seed::hash64(&i.to_le_bytes(), 0x4242);
     let initial = jump_hash(k, 8192)?;
     if !flat_engine.is_active(initial) {
       removed_hits += 1;
@@ -499,7 +499,7 @@ fn flat_replacer_and_map_modes_match_snapshot_chain_across_8192_boundary() -> Vo
 
   let mut map_removed_hits = 0usize;
   for i in 0..20_000u64 {
-    let k = ihash::seed::hash64(&i.to_le_bytes(), 0x4242);
+    let k = seed::hash64(&i.to_le_bytes(), 0x4242);
     let initial = jump_hash(k, 8193)?;
     if !map_engine.is_active(initial) {
       map_removed_hits += 1;
