@@ -6,6 +6,7 @@ mod reconfig;
 mod recover;
 mod types;
 
+use core::fmt::{Debug, Formatter, Result as FmtResult};
 use std::collections::BTreeMap;
 
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -54,12 +55,13 @@ pub struct Replica {
   register_map: HashMap<Slot, RegisterEntry>,
   proposer_map: HashMap<Slot, SlotProposer>,
   decided_map: BTreeMap<Slot, Proposal>,
+  gap_first_seen: BTreeMap<Slot, u64>,
   fast_path_count: u64,
   fenced: bool,
 }
 
-impl core::fmt::Debug for PendingPersist {
-  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for PendingPersist {
+  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
     f.debug_struct("PendingPersist")
       .field("slots", &self.slots)
       .field("effect_cnt", &self.effects.len())
@@ -93,7 +95,9 @@ impl Replica {
     for &id in &member_li {
       member_set.insert(id);
     }
-    let preferred_leader = committed_cfg.preferred_leader();
+    let preferred_leader = committed_cfg
+      .preferred_leader()
+      .ok_or(ConsensusErr::InvalidMemberSet)?;
     Ok(Self {
       self_id: cfg.self_id,
       initial_voter_li,
@@ -124,6 +128,7 @@ impl Replica {
       register_map: HashMap::new(),
       proposer_map: HashMap::new(),
       decided_map: BTreeMap::new(),
+      gap_first_seen: BTreeMap::new(),
       fast_path_count: 0,
       fenced: false,
     })
@@ -439,6 +444,7 @@ impl Replica {
       self.decided_map.clear();
     }
     self.register_map.retain(|&s, _| s > through);
+    self.gap_first_seen.retain(|&s, _| s > through);
     self.prune_cfg_history_through(through);
     let mut dropped_keys = Vec::new();
     self.proposer_map.retain(|&s, p| {

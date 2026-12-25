@@ -5,7 +5,8 @@ use core::cmp::Ordering;
 use memento_hash::NodeId;
 
 use crate::{
-  config::union_node_li,
+  config::{ConfigCmd, union_node_li},
+  error::{ConsensusErr, ConsensusResult},
   proposal::{FIRST_STEP, LEADER_PRIORITY, MAX_STEP, PriorityRng, Proposal, Step, ValueKey},
 };
 
@@ -124,36 +125,44 @@ pub struct SlotProposer {
 
 impl SlotProposer {
   /// Creates a proposer at round 1, phase 0 for `spec`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ConsensusErr::InvalidMemberSet`] when the voter union is empty or exceeds 64 members.
   pub fn new(
     spec: impl Into<QuorumSpec>,
     role: ProposerRole,
     value: Proposal,
     rng: &mut PriorityRng,
-  ) -> Self {
+  ) -> ConsensusResult<Self> {
     Self::new_with_epoch(spec, 0, role, value, rng)
   }
 
   /// Creates a proposer tagged with `cfg_epoch` at round 1, phase 0.
   ///
-  /// # Panics
+  /// # Errors
   ///
-  /// Panics if the combined voter union exceeds 64 members.
+  /// Returns [`ConsensusErr::InvalidMemberSet`] when the combined voter union is empty or exceeds 64 members.
   pub fn new_with_epoch(
     spec: impl Into<QuorumSpec>,
     cfg_epoch: u64,
     role: ProposerRole,
     value: Proposal,
     rng: &mut PriorityRng,
-  ) -> Self {
+  ) -> ConsensusResult<Self> {
     let spec = spec.into();
     let (all_peers, old_quorum, new_quorum, old_mask, new_mask) = match spec {
       QuorumSpec::Single(peer_li) => {
         let sorted = normalize_peer_group(peer_li);
-        let q = sorted.len() / 2 + 1;
-        let om = if sorted.len() == MAX_PROPOSER_PEERS {
+        let n = sorted.len();
+        if n == 0 || n > MAX_PROPOSER_PEERS {
+          return Err(ConsensusErr::InvalidMemberSet);
+        }
+        let q = n / 2 + 1;
+        let om = if n == MAX_PROPOSER_PEERS {
           u64::MAX
         } else {
-          (1u64 << sorted.len()) - 1
+          (1u64 << n) - 1
         };
         (sorted, q, 0, om, 0)
       }
@@ -161,6 +170,10 @@ impl SlotProposer {
         let old_sorted = normalize_peer_group(old_li);
         let new_sorted = normalize_peer_group(new_li);
         let all = union_node_li(&old_sorted, &new_sorted);
+        let n = all.len();
+        if n == 0 || n > MAX_PROPOSER_PEERS {
+          return Err(ConsensusErr::InvalidMemberSet);
+        }
         let oq = old_sorted.len() / 2 + 1;
         let nq = new_sorted.len() / 2 + 1;
         let om = build_group_mask(&all, &old_sorted);
@@ -169,10 +182,6 @@ impl SlotProposer {
       }
     };
     let n = all_peers.len();
-    assert!(
-      n <= MAX_PROPOSER_PEERS,
-      "proposer witness union exceeds {MAX_PROPOSER_PEERS} members"
-    );
     let mut peers = [NodeId(0); MAX_PROPOSER_PEERS];
     peers[..n].copy_from_slice(&all_peers);
     let own_key = value.key;
@@ -202,7 +211,7 @@ impl SlotProposer {
       decided: false,
     };
     proposer.prepare(rng);
-    proposer
+    Ok(proposer)
   }
 
   /// Returns the voter configuration epoch governing this proposer.
@@ -214,7 +223,7 @@ impl SlotProposer {
   /// Returns `true` when the working proposal encodes a consensus reconfiguration command.
   #[inline]
   pub(crate) fn is_config_proposal(&self) -> bool {
-    crate::config::ConfigCmd::is_config_payload(&self.working.payload)
+    ConfigCmd::is_config_payload(&self.working.payload)
   }
 
   #[inline]

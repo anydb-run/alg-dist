@@ -1,4 +1,4 @@
-use core::error::Error as StdError;
+use core::{error::Error as StdError, mem::take};
 use std::collections::VecDeque;
 
 use ihash::{HashMap, HashMapExt};
@@ -79,7 +79,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     }
 
     while !ack_li.is_empty() || !queue.is_empty() {
-      for (node, pid) in core::mem::take(&mut ack_li) {
+      for (node, pid) in take(&mut ack_li) {
         if let (Some(rep), Some(disk)) = (replica_map.get_mut(&node), disk_map.get_mut(&node)) {
           let follow = rep.step(Input::Persisted(pid))?;
           apply_actions(node, follow, disk, &mut queue, &mut ack_li, &mut commit_li);

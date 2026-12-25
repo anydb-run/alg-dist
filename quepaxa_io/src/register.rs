@@ -1,6 +1,9 @@
 //! Interval summary recorder register (QuePaxa Algorithm 3).
 
-use crate::proposal::{Proposal, Step};
+use crate::{
+  config::ConfigCmd,
+  proposal::{Proposal, Step},
+};
 
 /// Per-slot recorder state `(step, first, agg, prev_agg)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -64,7 +67,7 @@ impl Register {
   #[inline]
   #[must_use]
   pub fn contains_config(&self) -> bool {
-    let is_cfg = |p: &Proposal| crate::config::ConfigCmd::is_config_payload(&p.payload);
+    let is_cfg = |p: &Proposal| ConfigCmd::is_config_payload(&p.payload);
     self.first.as_ref().is_some_and(is_cfg)
       || self.agg.as_ref().is_some_and(is_cfg)
       || self.prev_agg.as_ref().is_some_and(is_cfg)

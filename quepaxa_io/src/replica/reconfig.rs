@@ -4,14 +4,15 @@ use memento_hash::NodeId;
 
 use super::{
   Replica,
-  types::{Action, PendingReconfig, ReconfigStage, StepBuf},
+  types::{Action, MAX_PIPELINE_GAP, PendingReconfig, ReconfigStage, StepBuf},
 };
 use crate::{
   config::{ConfigCmd, VoterConfig, VoterPhase, normalize_voter_li},
+  durable::PersistRecord,
   error::{ConsensusErr, ConsensusResult},
   msg::{Envelope, Msg},
   proposal::{Proposal, Slot, ValueKey},
-  proposer::{QuorumSpec, SlotProposer},
+  proposer::{ProposerRole, QuorumSpec, SlotProposer},
 };
 
 const DRAIN_CATCHUP_GAP: u64 = 4;
@@ -205,7 +206,7 @@ impl Replica {
         new_li,
       },
       &mut out,
-    );
+    )?;
     if let Some(reconf) = &mut self.reconfig_state {
       reconf.stage = ReconfigStage::FinalizeInFlight { slot };
     }
@@ -379,7 +380,10 @@ impl Replica {
           old_li: old_li.clone(),
           new_li: reconf.target_li,
         };
-        let slot = self.submit_config_cmd(cmd, out);
+        let Ok(slot) = self.submit_config_cmd(cmd, out) else {
+          out.extend(self.fence());
+          return;
+        };
         if let Some(st) = &mut self.reconfig_state {
           st.stage = ReconfigStage::JointInFlight { slot };
         }
@@ -398,7 +402,10 @@ impl Replica {
           cfg_epoch: self.committed_cfg.cfg_epoch.saturating_add(1),
           new_li: new_li.clone(),
         };
-        let slot = self.submit_config_cmd(cmd, out);
+        let Ok(slot) = self.submit_config_cmd(cmd, out) else {
+          out.extend(self.fence());
+          return;
+        };
         if let Some(st) = &mut self.reconfig_state {
           st.stage = ReconfigStage::FinalizeInFlight { slot };
         }
@@ -407,7 +414,7 @@ impl Replica {
     }
   }
 
-  fn submit_config_cmd(&mut self, cmd: ConfigCmd, out: &mut Vec<Action>) -> Slot {
+  fn submit_config_cmd(&mut self, cmd: ConfigCmd, out: &mut Vec<Action>) -> ConsensusResult<Slot> {
     let slot = self.next_open_slot();
     self.note_known_slot(slot);
     let seq = self.next_seq;
@@ -425,15 +432,216 @@ impl Replica {
     };
     let spec = quorum_spec_for(slot_cfg);
     let proposer =
-      SlotProposer::new_with_epoch(spec, slot_cfg.cfg_epoch, role, value, &mut self.rng);
+      SlotProposer::new_with_epoch(spec, slot_cfg.cfg_epoch, role, value, &mut self.rng)?;
     self.proposer_map.insert(slot, proposer);
     let mut buf = StepBuf::new(self.next_commit_slot);
-    buf.dur_rec.push(crate::durable::PersistRecord::Seq {
+    buf.dur_rec.push(PersistRecord::Seq {
       next_seq: self.next_seq,
     });
     self.drive_proposer_local(slot, &mut buf);
     self.flush_step_buf(buf, out);
-    slot
+    Ok(slot)
+  }
+
+  pub(super) fn lowest_higher_active_slot(&self, slot: Slot) -> Option<Slot> {
+    let above = slot.0.checked_add(1).map(Slot)?;
+    let dec = self.decided_map.range(above..).next().map(|(&s, _)| s);
+    let reg = self
+      .register_map
+      .keys()
+      .copied()
+      .filter(|&s| s > slot)
+      .min();
+    let prop = self
+      .proposer_map
+      .keys()
+      .copied()
+      .filter(|&s| s > slot)
+      .min();
+    [dec, reg, prop].into_iter().flatten().min()
+  }
+
+  pub(super) fn sanitize_blocked_config_register(&mut self, slot: Slot) -> bool {
+    let Some(entry) = self.register_map.get_mut(&slot) else {
+      return false;
+    };
+    if !entry.register.contains_config() {
+      return false;
+    }
+    let is_cfg = |p: &Proposal| ConfigCmd::is_config_payload(&p.payload);
+    if entry.register.first.as_ref().is_some_and(is_cfg) {
+      entry.register.first = None;
+    }
+    if entry.register.agg.as_ref().is_some_and(is_cfg) {
+      entry.register.agg = None;
+    }
+    if entry.register.prev_agg.as_ref().is_some_and(is_cfg) {
+      entry.register.prev_agg = None;
+    }
+    if entry.register.first.is_none()
+      && entry.register.agg.is_none()
+      && entry.register.prev_agg.is_none()
+    {
+      self.register_map.remove(&slot);
+    }
+    true
+  }
+
+  pub(super) fn abort_blocked_reconfig_proposals(&mut self, out: &mut Vec<Action>) {
+    let Some(reconf) = self.reconfig_state.as_mut() else {
+      return;
+    };
+    let blocked_slot = match reconf.stage {
+      ReconfigStage::JointInFlight { slot } | ReconfigStage::FinalizeInFlight { slot } => slot,
+      ReconfigStage::WaitingCatchup => return,
+    };
+    if self.decided_map.contains_key(&blocked_slot) || !self.has_slot_above(blocked_slot) {
+      return;
+    }
+    self.proposer_map.remove(&blocked_slot);
+    let _ = self.sanitize_blocked_config_register(blocked_slot);
+    let effective_slot = self.committed_cfg.effective_slot;
+    if let Some(reconf) = &mut self.reconfig_state {
+      match reconf.stage {
+        ReconfigStage::JointInFlight { .. } => {
+          reconf.stage = ReconfigStage::WaitingCatchup;
+          reconf.drain_deadline_tick = None;
+        }
+        ReconfigStage::FinalizeInFlight { .. } => {
+          if reconf.auto_finalize {
+            reconf.stage = ReconfigStage::JointInFlight {
+              slot: effective_slot,
+            };
+            reconf.drain_deadline_tick = None;
+          } else {
+            self.reconfig_state = None;
+          }
+        }
+        ReconfigStage::WaitingCatchup => {}
+      }
+    }
+    self.drive_gap_slot(blocked_slot, out);
+  }
+
+  pub(super) fn send_higher_slot_hint(&mut self, from: NodeId, slot: Slot, out: &mut Vec<Action>) {
+    let next = Slot(slot.0.saturating_add(1));
+    let has_decided_above = self.decided_map.range(next..).next().is_some()
+      || self.snap_through.is_some_and(|s| s >= next);
+    if has_decided_above {
+      self.on_catch_up_req(from, next, out);
+    } else if let Some(hi) = self.lowest_higher_active_slot(slot) {
+      self.drive_gap_slot(hi, out);
+      if !self.unpersisted_slots.contains_key(&hi)
+        && let Some(proposer) = self.proposer_map.get(&hi)
+        && let Some(req) = proposer.request_for(from)
+      {
+        out.push(Action::Send(Envelope {
+          from: self.self_id,
+          to: from,
+          msg: Msg::RecordReq {
+            slot: hi,
+            step: proposer.step(),
+            cfg_epoch: proposer.cfg_epoch(),
+            proposal: req,
+          },
+        }));
+      }
+    }
+  }
+
+  pub(super) fn drive_gap_slot(&mut self, slot: Slot, out: &mut Vec<Action>) {
+    if self.fenced
+      || !self.committed_cfg.is_voter(self.self_id)
+      || slot.0 < self.next_commit_slot
+      || self.snap_through.is_some_and(|s| slot <= s)
+      || self.decided_map.contains_key(&slot)
+      || self.proposer_map.contains_key(&slot)
+      || self.unpersisted_slots.contains_key(&slot)
+      || self.uncommitted_config_slot_below(slot)
+    {
+      return;
+    }
+    let (slot_cfg_epoch, spec) = {
+      let slot_cfg = self.config_at(slot);
+      (slot_cfg.cfg_epoch, quorum_spec_for(slot_cfg))
+    };
+    let existing_non_cfg = self.register_map.get(&slot).and_then(|e| {
+      [&e.register.agg, &e.register.first, &e.register.prev_agg]
+        .into_iter()
+        .flatten()
+        .find(|p| !ConfigCmd::is_config_payload(&p.payload))
+        .cloned()
+    });
+    let mut buf = StepBuf::new(self.next_commit_slot);
+    let value = if let Some(prop) = existing_non_cfg {
+      Proposal {
+        priority: 0,
+        key: prop.key,
+        payload: prop.payload,
+      }
+    } else {
+      let seq = self.next_seq;
+      self.next_seq = self.next_seq.saturating_add(1);
+      buf.dur_rec.push(PersistRecord::Seq {
+        next_seq: self.next_seq,
+      });
+      Proposal {
+        priority: 0,
+        key: ValueKey {
+          origin: self.self_id,
+          seq,
+        },
+        payload: Vec::new(),
+      }
+    };
+    let Ok(proposer) = SlotProposer::new_with_epoch(
+      spec,
+      slot_cfg_epoch,
+      ProposerRole::Follower,
+      value,
+      &mut self.rng,
+    ) else {
+      return;
+    };
+    self.proposer_map.insert(slot, proposer);
+    self.gap_first_seen.remove(&slot);
+    self.drive_proposer_local(slot, &mut buf);
+    self.flush_step_buf(buf, out);
+  }
+
+  pub(super) fn drive_stalled_gaps(&mut self, out: &mut Vec<Action>) {
+    if self.fenced || !self.committed_cfg.is_voter(self.self_id) {
+      return;
+    }
+    let Some(max_k) = self.max_known_slot else {
+      return;
+    };
+    if max_k < self.next_commit_slot {
+      return;
+    }
+    let upper = max_k.min(self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP));
+    let stall_ticks = self.retransmit_tick.saturating_mul(2);
+    let mut to_drive = Vec::new();
+    for raw in self.next_commit_slot..=upper {
+      let s = Slot(raw);
+      if self.decided_map.contains_key(&s)
+        || self.proposer_map.contains_key(&s)
+        || self.unpersisted_slots.contains_key(&s)
+      {
+        self.gap_first_seen.remove(&s);
+        continue;
+      }
+      if !(self.register_map.contains_key(&s) || self.has_slot_above(s)) {
+        continue;
+      }
+      let first_tick = *self.gap_first_seen.entry(s).or_insert(self.tick_now);
+      if self.tick_now.saturating_sub(first_tick) > stall_ticks {
+        to_drive.push(s);
+      }
+    }
+    for s in to_drive {
+      self.drive_gap_slot(s, out);
+    }
   }
 
   pub(super) fn apply_committed_config_cmd(
@@ -462,7 +670,9 @@ impl Replica {
     for &id in &self.member_li {
       self.member_set.insert(id);
     }
-    self.preferred_leader = self.committed_cfg.preferred_leader();
+    if let Some(leader) = self.committed_cfg.preferred_leader() {
+      self.preferred_leader = leader;
+    }
     self.learner_set.retain(|id| !self.member_set.contains(id));
 
     if !self.committed_cfg.is_voter(self.self_id) {

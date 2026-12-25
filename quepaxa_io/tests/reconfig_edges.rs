@@ -429,7 +429,7 @@ fn cs1_06_uncompacted_log_range_scan_proposer_dedup_and_rng_diversity() -> Void 
     ProposerRole::Follower,
     prop.clone(),
     &mut rng,
-  );
+  )?;
   let req_a = sp.request_for(a).unwrap();
   assert_eq!(
     sp.on_reply(
@@ -491,5 +491,28 @@ fn cs1_06_uncompacted_log_range_scan_proposer_dedup_and_rng_diversity() -> Void 
     set
   };
   assert_ne!(extract_prios(&fa), extract_prios(&ra));
+
+  // R2L1_07: SlotProposer rejects >64-member voter union explicitly without panicking,
+  // and multi-peer broadcast moves final Decided envelope without unreachable!.
+  let big_old: Vec<NodeId> = (1..=40).map(NodeId).collect();
+  let big_new: Vec<NodeId> = (26..=65).map(NodeId).collect();
+  assert_eq!(
+    SlotProposer::new_with_epoch(
+      QuorumSpec::Joint {
+        old_li: big_old,
+        new_li: big_new,
+      },
+      1,
+      ProposerRole::Follower,
+      prop.clone(),
+      &mut rng,
+    )
+    .unwrap_err(),
+    ConsensusErr::InvalidMemberSet
+  );
+  assert_eq!(
+    SlotProposer::new(Vec::<NodeId>::new(), ProposerRole::Follower, prop, &mut rng).unwrap_err(),
+    ConsensusErr::InvalidMemberSet
+  );
   OK
 }

@@ -7,6 +7,7 @@ use crate::{
   durable::{PersistId, PersistMode, PersistRecord, Snapshot},
   msg::Envelope,
   proposal::{Slot, ValueKey},
+  register::Register,
 };
 
 /// Maximum witness group size enforced during configuration validation.
@@ -147,7 +148,7 @@ pub(super) struct PendingPersist {
 #[derive(Debug, Clone)]
 pub(super) struct RegisterEntry {
   pub(super) cfg_epoch: u64,
-  pub(super) register: crate::register::Register,
+  pub(super) register: Register,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -24,7 +24,7 @@ impl Replica {
   /// Returns the [`ProposerRole`] that `self` would use if proposing at `slot` under `slot_cfg` (`RL4_03`).
   #[must_use]
   pub fn slot_proposer_role(&self, slot: Slot, slot_cfg: &VoterConfig) -> ProposerRole {
-    if self.self_id == slot_cfg.preferred_leader()
+    if slot_cfg.preferred_leader() == Some(self.self_id)
       && !self.register_map.contains_key(&slot)
       && !self.decided_map.contains_key(&slot)
     {
@@ -77,7 +77,7 @@ impl Replica {
     };
     let spec = quorum_spec_for(slot_cfg);
     let proposer =
-      SlotProposer::new_with_epoch(spec, slot_cfg.cfg_epoch, role, value, &mut self.rng);
+      SlotProposer::new_with_epoch(spec, slot_cfg.cfg_epoch, role, value, &mut self.rng)?;
     self.proposer_map.insert(slot, proposer);
     self.live_proposals.insert(key, Some(slot));
     let mut buf = StepBuf::new(self.next_commit_slot);
@@ -196,7 +196,12 @@ impl Replica {
       {
         match reconf.stage {
           ReconfigStage::JointInFlight { slot: s } if s == slot => {
-            self.reconfig_state = None;
+            if decided_is_config {
+              self.reconfig_state = None;
+            } else {
+              reconf.stage = ReconfigStage::WaitingCatchup;
+              reconf.drain_deadline_tick = None;
+            }
           }
           ReconfigStage::FinalizeInFlight { slot: s } if s == slot => {
             if decided_is_config {
@@ -257,27 +262,30 @@ impl Replica {
     match self.record_decision(slot, &proposal, buf) {
       Ok(true) => {
         let slot_cfg = self.config_at(slot).clone();
-        if from_local_proposer && was_first_step && self.self_id == slot_cfg.preferred_leader() {
+        if from_local_proposer
+          && was_first_step
+          && slot_cfg.preferred_leader() == Some(self.self_id)
+        {
           self.fast_path_count = self.fast_path_count.saturating_add(1);
         }
         if from_local_proposer {
           let peers = self.broadcast_peer_li(&slot_cfg);
           buf.gated_env.reserve(peers.len());
-          let mut iter = peers.into_iter().peekable();
-          let mut prop_opt = Some(proposal);
-          while let Some(peer) = iter.next() {
-            let prop = if iter.peek().is_none() {
-              prop_opt.take().unwrap_or_else(|| unreachable!())
-            } else {
-              prop_opt.as_ref().unwrap_or_else(|| unreachable!()).clone()
-            };
+          if let Some((&last_peer, rest_peers)) = peers.split_last() {
+            for &peer in rest_peers {
+              buf.gated_env.push(Envelope {
+                from: self.self_id,
+                to: peer,
+                msg: Msg::Decided {
+                  slot,
+                  proposal: proposal.clone(),
+                },
+              });
+            }
             buf.gated_env.push(Envelope {
               from: self.self_id,
-              to: peer,
-              msg: Msg::Decided {
-                slot,
-                proposal: prop,
-              },
+              to: last_peer,
+              msg: Msg::Decided { slot, proposal },
             });
           }
         }
@@ -304,6 +312,9 @@ impl Replica {
         .push((slot, prop.key, prop.payload.clone()));
     }
     if self.next_commit_slot > before {
+      self
+        .gap_first_seen
+        .retain(|&s, _| s.0 >= self.next_commit_slot);
       buf.scheduled_next_commit = self.next_commit_slot;
       buf.dur_rec.push(PersistRecord::CommitFrontier {
         next_commit_slot: self.next_commit_slot,
@@ -345,6 +356,7 @@ impl Replica {
         let mut buf = StepBuf::new(self.next_commit_slot);
         self.finish_decision(slot, proposal, false, &mut buf);
         self.flush_step_buf(buf, out);
+        self.abort_blocked_reconfig_proposals(out);
       }
       Msg::CatchUpReq { from_slot } => {
         if !self.comm_peer_contains(env.from) {
@@ -460,7 +472,7 @@ impl Replica {
     if !self.committed_cfg.is_voter(self.self_id) {
       return;
     }
-    if step > MAX_STEP || proposal.payload.len() > self.max_payload_byte {
+    if !(FIRST_STEP..=MAX_STEP).contains(&step) || proposal.payload.len() > self.max_payload_byte {
       return;
     }
     if slot.0 >= self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP) {
@@ -469,10 +481,25 @@ impl Replica {
     if self.uncommitted_config_slot_below(slot) {
       return;
     }
-    if let Some(cmd) = ConfigCmd::decode(&proposal.payload)
-      && (self.has_slot_above(slot) || !self.validate_incoming_config_cmd(slot, &cmd))
-    {
-      return;
+    if let Some(cmd) = ConfigCmd::decode(&proposal.payload) {
+      if self.has_slot_above(slot) {
+        self.send_higher_slot_hint(from, slot, out);
+        self.drive_gap_slot(slot, out);
+        return;
+      }
+      if !self.validate_incoming_config_cmd(slot, &cmd) {
+        if cmd.cfg_epoch() <= self.committed_cfg.cfg_epoch
+          && self.committed_cfg.effective_slot.0 > 0
+          && self.comm_peer_contains(from)
+        {
+          self.on_catch_up_req(
+            from,
+            Slot(self.committed_cfg.effective_slot.0.saturating_sub(1)),
+            out,
+          );
+        }
+        return;
+      }
     }
 
     if self
@@ -483,6 +510,13 @@ impl Replica {
       return;
     }
     self.note_known_slot(slot);
+    if slot.0 >= self.next_commit_slot
+      && !self.decided_map.contains_key(&slot)
+      && !self.proposer_map.contains_key(&slot)
+    {
+      self.gap_first_seen.entry(slot).or_insert(self.tick_now);
+    }
+    self.abort_blocked_reconfig_proposals(out);
     let entry = self
       .register_map
       .entry(slot)
@@ -545,6 +579,19 @@ impl Replica {
     if !slot_cfg.is_voter(from) || req_cfg_epoch != slot_cfg.cfg_epoch {
       return;
     }
+    if (reply
+      .first
+      .as_ref()
+      .is_some_and(|p| ConfigCmd::is_config_payload(&p.payload))
+      || reply
+        .prev_agg
+        .as_ref()
+        .is_some_and(|p| ConfigCmd::is_config_payload(&p.payload)))
+      && self.has_slot_above(slot)
+    {
+      self.send_higher_slot_hint(from, slot, out);
+      return;
+    }
     let progress = match self.proposer_map.get_mut(&slot) {
       Some(p) if p.cfg_epoch() == req_cfg_epoch => p.on_reply(from, reply, &mut self.rng),
       _ => return,
@@ -562,7 +609,7 @@ impl Replica {
     self.flush_step_buf(buf, out);
   }
 
-  fn on_catch_up_req(&self, from: NodeId, from_slot: Slot, out: &mut Vec<Action>) {
+  pub(super) fn on_catch_up_req(&self, from: NodeId, from_slot: Slot, out: &mut Vec<Action>) {
     if self.snap_through.is_some_and(|s| from_slot <= s) {
       out.push(Action::Send(Envelope {
         from: self.self_id,
@@ -651,6 +698,7 @@ impl Replica {
       });
     }
     self.flush_step_buf(buf, out);
+    self.abort_blocked_reconfig_proposals(out);
   }
 
   pub(super) fn heartbeat_committed_slot(&self) -> Option<Slot> {
@@ -678,6 +726,7 @@ impl Replica {
         out.push(Action::Send(env));
       }
     }
+    self.drive_stalled_gaps(out);
     if self.tick_now.is_multiple_of(self.heartbeat_tick) {
       let committed = self.heartbeat_committed_slot();
       if committed.is_some()

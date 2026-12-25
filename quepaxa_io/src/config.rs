@@ -100,14 +100,12 @@ impl VoterConfig {
 
   /// Deterministic preferred leader for round-1 fast path in this configuration.
   #[must_use]
-  pub fn preferred_leader(&self) -> NodeId {
+  pub fn preferred_leader(&self) -> Option<NodeId> {
     match &self.phase {
-      VoterPhase::Single { voter_li } => voter_li.first().copied().unwrap_or(NodeId(0)),
-      VoterPhase::Joint { old_li, new_li } => old_li
-        .first()
-        .copied()
-        .or_else(|| new_li.first().copied())
-        .unwrap_or(NodeId(0)),
+      VoterPhase::Single { voter_li } => voter_li.first().copied(),
+      VoterPhase::Joint { old_li, new_li } => {
+        old_li.first().copied().or_else(|| new_li.first().copied())
+      }
     }
   }
 }
@@ -276,7 +274,7 @@ pub(crate) fn union_node_li(a: &[NodeId], b: &[NodeId]) -> Vec<NodeId> {
 }
 
 fn write_node_li(buf: &mut Vec<u8>, li: &[NodeId]) {
-  let len = u16::try_from(li.len()).unwrap_or(u16::MAX);
+  let len = li.len() as u16;
   buf.extend_from_slice(&len.to_le_bytes());
   for &id in li {
     buf.extend_from_slice(&id.0.to_le_bytes());

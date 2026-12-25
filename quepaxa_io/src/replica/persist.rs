@@ -189,6 +189,12 @@ impl Replica {
     {
       return Err(ConsensusErr::CorruptSnapshot);
     }
+    if let Some(vc) = &snap.voter_cfg
+      && (vc.effective_slot > Slot(snap.through_slot.0.saturating_add(1))
+        || vc.cfg_epoch < self.committed_cfg.cfg_epoch)
+    {
+      return Err(ConsensusErr::CorruptSnapshot);
+    }
     let min_local = self.next_commit_slot.max(
       self
         .pending_snap_through
@@ -206,8 +212,8 @@ impl Replica {
       .max(target_through.0.saturating_add(1));
     self.pending_snap_through = Some(target_through);
     let target_cfg = match &snap.voter_cfg {
-      Some(vc) if vc.cfg_epoch >= self.committed_cfg.cfg_epoch => vc.clone(),
-      _ => self.committed_cfg.clone(),
+      Some(vc) => vc.clone(),
+      None => self.committed_cfg.clone(),
     };
     let records = self.export_checkpoint_with_cfg(
       Some(snap.clone()),
