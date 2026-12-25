@@ -296,9 +296,13 @@ fn install_snapshot_crash_and_validation() -> Void {
   assert_eq!(rep.next_commit_slot(), Slot(0));
   assert_eq!(rep.snap_through(), None);
 
+  // Standard IEEE CRC32 ground-truth vectors match Snapshot::crc32.
+  assert_eq!(crc32(b""), 0);
+  assert_eq!(Snapshot::new(Slot(4), b"123456789".to_vec()).crc32, 0xcbf4_3926);
+
   // Valid snapshot emits atomic Replace before updating durable state.
   let good = Snapshot::new(Slot(4), b"good-state".to_vec());
-  assert_eq!(good.crc32, crc32(b"good-state"));
+  assert!(good.verify());
   let act_li = rep.step(Input::InstallSnapshot(good.clone()))?;
   assert!(matches!(
     act_li.first(),

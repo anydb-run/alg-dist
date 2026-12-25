@@ -8,37 +8,11 @@ use crate::{
   register::Register,
 };
 
-const CRC32_POLY: u32 = 0xEDB8_8320;
-
-const CRC32_TABLE: [u32; 256] = {
-  let mut table = [0u32; 256];
-  let mut i = 0usize;
-  while i < 256 {
-    let mut c = i as u32;
-    let mut j = 0usize;
-    while j < 8 {
-      if (c & 1) != 0 {
-        c = CRC32_POLY ^ (c >> 1);
-      } else {
-        c >>= 1;
-      }
-      j += 1;
-    }
-    table[i] = c;
-    i += 1;
-  }
-  table
-};
-
-/// Computes the standard IEEE CRC32 checksum of `data`.
+/// Computes the standard IEEE CRC32 checksum of `data` via `crc32fast`.
 #[must_use]
+#[inline]
 pub fn crc32(data: &[u8]) -> u32 {
-  let mut crc = !0u32;
-  for &byte in data {
-    let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-    crc = CRC32_TABLE[idx] ^ (crc >> 8);
-  }
-  !crc
+  crc32fast::hash(data)
 }
 
 /// Compacted application snapshot marker with IEEE CRC32 integrity checksum.
