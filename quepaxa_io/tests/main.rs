@@ -583,3 +583,177 @@ fn heartbeat_and_commit_wait_for_persistence() -> Void {
   )));
   OK
 }
+
+#[test]
+fn rv25_03_bounded_catchup_reply_converges_over_large_log() -> Void {
+  let members: Vec<NodeId> = (1..=3).map(NodeId).collect();
+  let mut replica_map = HashMap::with_capacity(3);
+  for &id in &members {
+    replica_map.insert(
+      id,
+      Replica::new(ConsensusCfg {
+        self_id: id,
+        member_li: members.clone(),
+        retransmit_tick: 2,
+        heartbeat_tick: 4,
+        max_payload_byte: 16 * 1024,
+      })?,
+    );
+  }
+  let mut log_map: HashMap<NodeId, Vec<(Slot, Vec<u8>)>> = HashMap::new();
+  let mut queue: VecDeque<Envelope> = VecDeque::new();
+  let isolated = true;
+
+  let total_slots = 120_u64; // 120 * 12 KiB = ~1.44 MiB (> 256 KiB single CatchUpReply cap)
+  for i in 0..total_slots {
+    let payload = vec![(i & 0xFF) as u8; 12 * 1024];
+    let (_, acts) = replica_map.get_mut(&NodeId(1)).unwrap().propose(payload)?;
+    let mut acks = Vec::new();
+    for act in acts {
+      if let Action::Persist { id, then, .. } = act {
+        queue.extend(then);
+        acks.push(id);
+      } else if let Action::Send(env) = act {
+        queue.push_back(env);
+      }
+    }
+    for id in acks {
+      let follow = replica_map
+        .get_mut(&NodeId(1))
+        .unwrap()
+        .step(Input::Persisted(id))?;
+      for act in follow {
+        if let Action::Send(env) = act {
+          queue.push_back(env);
+        }
+      }
+    }
+    for _ in 0..4 {
+      while let Some(env) = queue.pop_front() {
+        if isolated && (env.from == NodeId(3) || env.to == NodeId(3)) {
+          continue;
+        }
+        let target = env.to;
+        let acts = replica_map
+          .get_mut(&target)
+          .unwrap()
+          .step(Input::Msg(env))?;
+        let mut acks = Vec::new();
+        for act in acts {
+          match act {
+            Action::Persist { id, then, .. } => {
+              queue.extend(then);
+              acks.push(id);
+            }
+            Action::Send(e) => queue.push_back(e),
+            Action::Commit { slot, payload, .. } => {
+              log_map.entry(target).or_default().push((slot, payload));
+            }
+            _ => {}
+          }
+        }
+        for id in acks {
+          let follow = replica_map
+            .get_mut(&target)
+            .unwrap()
+            .step(Input::Persisted(id))?;
+          for act in follow {
+            match act {
+              Action::Send(e) => queue.push_back(e),
+              Action::Commit { slot, payload, .. } => {
+                log_map.entry(target).or_default().push((slot, payload));
+              }
+              _ => {}
+            }
+          }
+        }
+      }
+    }
+  }
+  assert_eq!(
+    replica_map[&NodeId(1)].committed_slot(),
+    Some(Slot(total_slots - 1))
+  );
+  assert_eq!(replica_map[&NodeId(3)].committed_slot(), None);
+
+  // Verify single CatchUpReq returns a bounded prefix (<= 256 KiB payload) starting at Slot(0).
+  let req_acts = replica_map
+    .get_mut(&NodeId(1))
+    .unwrap()
+    .step(Input::Msg(Envelope {
+      from: NodeId(3),
+      to: NodeId(1),
+      msg: Msg::CatchUpReq { from_slot: Slot(0) },
+    }))?;
+  let first_reply_len = req_acts
+    .iter()
+    .find_map(|a| match a {
+      Action::Send(Envelope {
+        msg: Msg::CatchUpReply { entry_li, .. },
+        ..
+      }) => Some(entry_li.len()),
+      _ => None,
+    })
+    .unwrap();
+  assert!(
+    first_reply_len < total_slots as usize,
+    "CatchUpReply dumped all {first_reply_len} entries without bound"
+  );
+
+  // Heal node 3 and settle: node 3 must catch up across multiple bounded CatchUpReply rounds.
+  for _ in 0..20 {
+    for &id in &members {
+      let acts = replica_map.get_mut(&id).unwrap().step(Input::Tick)?;
+      for act in acts {
+        if let Action::Send(e) = act {
+          queue.push_back(e);
+        }
+      }
+    }
+    while let Some(env) = queue.pop_front() {
+      let target = env.to;
+      let acts = replica_map
+        .get_mut(&target)
+        .unwrap()
+        .step(Input::Msg(env))?;
+      let mut acks = Vec::new();
+      for act in acts {
+        match act {
+          Action::Persist { id, then, .. } => {
+            queue.extend(then);
+            acks.push(id);
+          }
+          Action::Send(e) => queue.push_back(e),
+          Action::Commit { slot, payload, .. } => {
+            log_map.entry(target).or_default().push((slot, payload));
+          }
+          _ => {}
+        }
+      }
+      for id in acks {
+        let follow = replica_map
+          .get_mut(&target)
+          .unwrap()
+          .step(Input::Persisted(id))?;
+        for act in follow {
+          match act {
+            Action::Send(e) => queue.push_back(e),
+            Action::Commit { slot, payload, .. } => {
+              log_map.entry(target).or_default().push((slot, payload));
+            }
+            _ => {}
+          }
+        }
+      }
+    }
+    if replica_map[&NodeId(3)].committed_slot() == Some(Slot(total_slots - 1)) {
+      break;
+    }
+  }
+  assert_eq!(
+    replica_map[&NodeId(3)].committed_slot(),
+    Some(Slot(total_slots - 1))
+  );
+  assert_eq!(log_map[&NodeId(3)].len(), total_slots as usize);
+  OK
+}

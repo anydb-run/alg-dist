@@ -12,7 +12,7 @@ mod register;
 mod replica;
 
 pub use config::{ConfigCmd, VoterConfig, VoterPhase};
-pub use durable::{PersistId, PersistMode, PersistRecord, Snapshot, crc32};
+pub use durable::{PersistId, PersistMode, PersistRecord, Snapshot, crc32, crc32_slices};
 pub use error::{ConsensusErr, ConsensusResult};
 pub use msg::{Envelope, Msg};
 pub use proposal::{

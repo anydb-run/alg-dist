@@ -15,6 +15,17 @@ pub fn crc32(data: &[u8]) -> u32 {
   crc32fast::hash(data)
 }
 
+/// Computes the standard IEEE CRC32 checksum across `parts` without copying.
+#[must_use]
+#[inline]
+pub fn crc32_slices(parts: &[&[u8]]) -> u32 {
+  let mut hasher = crc32fast::Hasher::new();
+  for part in parts {
+    hasher.update(part);
+  }
+  hasher.finalize()
+}
+
 /// Compacted application snapshot marker with IEEE CRC32 integrity checksum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {

@@ -1133,3 +1133,105 @@ fn rv11_01_recover_replays_valid_config_over_large_data_and_rejects_invalid_conf
   assert_eq!(err, ConsensusErr::MemberMismatch);
   OK
 }
+
+#[test]
+fn rv21_04_online_invalid_config_and_invalid_snap_cfg_fail_closed() -> Void {
+  let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+  let mut rep = Replica::new(cfg_for(c, &[a, b, c]))?;
+
+  // Propose 3 local slots; slots 0 and 1 will be overwritten by decided messages
+  // while slot 2 (local_key2) stays unfinished in proposer_map.
+  let (_, p0_acts) = rep.propose(b"p0".to_vec())?;
+  let (_, p1_acts) = rep.propose(b"p1".to_vec())?;
+  let (local_key2, p2_acts) = rep.propose(b"pending-slot-2".to_vec())?;
+
+  let bad_cfg_payload = ConfigCmd::Finalize {
+    cfg_epoch: 1,
+    new_li: vec![a, b, d],
+  }
+  .encode();
+  let dec0 = rep.step(Input::Msg(Envelope {
+    from: a,
+    to: c,
+    msg: Msg::Decided {
+      slot: Slot(0),
+      proposal: Proposal {
+        priority: LEADER_PRIORITY,
+        key: ValueKey { origin: a, seq: 1 },
+        payload: bad_cfg_payload,
+      },
+    },
+  }))?;
+  let dec1 = rep.step(Input::Msg(Envelope {
+    from: a,
+    to: c,
+    msg: Msg::Decided {
+      slot: Slot(1),
+      proposal: Proposal {
+        priority: LEADER_PRIORITY,
+        key: ValueKey { origin: a, seq: 2 },
+        payload: b"slot-1-after-bad-cfg".to_vec(),
+      },
+    },
+  }))?;
+
+  let mut pids = Vec::new();
+  for act in p0_acts
+    .into_iter()
+    .chain(p1_acts)
+    .chain(p2_acts)
+    .chain(dec0)
+    .chain(dec1)
+  {
+    if let Action::Persist { id, .. } = act {
+      pids.push(id);
+    }
+  }
+  assert!(!pids.is_empty());
+
+  let mut emitted = Vec::new();
+  for pid in pids {
+    if !rep.is_fenced() {
+      emitted.extend(rep.step(Input::Persisted(pid))?);
+    }
+  }
+
+  assert!(rep.is_fenced());
+  assert!(
+    !emitted
+      .iter()
+      .any(|a| matches!(a, Action::ConfigChanged(_))),
+    "invalid ConfigCmd must not emit Action::ConfigChanged"
+  );
+  assert!(
+    !emitted
+      .iter()
+      .any(|a| matches!(a, Action::Commit { slot: Slot(1), .. })),
+    "subsequent slot 1 must not commit after invalid ConfigCmd"
+  );
+  assert!(
+    emitted.contains(&Action::Dropped {
+      key: local_key2,
+      slot: Some(Slot(2)),
+      reason: DropReason::Fenced,
+    }),
+    "unfinished local proposal must receive DropReason::Fenced, got {emitted:?}"
+  );
+
+  // Invalid voter_cfg inside Snapshot must be rejected with zero SnapshotInstalled.
+  let mut rep_snap = Replica::new(cfg_for(c, &[a, b, c]))?;
+  let invalid_vc = quepaxa_io::VoterConfig {
+    cfg_epoch: 1,
+    effective_slot: Slot(5),
+    phase: VoterPhase::Single {
+      voter_li: vec![b, a], // unsorted / invalid
+    },
+  };
+  let bad_snap = Snapshot::new_with_cfg(Slot(4), b"snap-state".to_vec(), invalid_vc);
+  assert_eq!(
+    rep_snap.step(Input::InstallSnapshot(bad_snap)).unwrap_err(),
+    ConsensusErr::CorruptSnapshot
+  );
+  assert_eq!(rep_snap.snap_through(), None);
+  OK
+}

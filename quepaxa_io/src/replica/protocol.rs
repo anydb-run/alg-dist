@@ -7,144 +7,21 @@ use memento_hash::NodeId;
 use super::{
   Replica,
   reconfig::quorum_spec_for,
-  types::{Action, MAX_PIPELINE_GAP, PersistEffect, ReconfigStage, StepBuf},
+  types::{Action, MAX_PIPELINE_GAP, ReconfigStage, StepBuf},
 };
 use crate::{
   config::ConfigCmd,
-  durable::{PersistId, PersistMode, PersistRecord, Snapshot},
+  durable::{PersistMode, PersistRecord},
   error::{ConsensusErr, ConsensusResult},
   msg::{Envelope, Msg},
   proposal::{FIRST_STEP, MAX_STEP, Proposal, Slot, Step, ValueKey},
   proposer::{Progress, ProposerRole, Reply, SlotProposer},
 };
 
+const MAX_CATCHUP_REPLY_BYTES: usize = 256 * 1024;
+const MAX_CATCHUP_REPLY_ENTRIES: usize = 256;
+
 impl Replica {
-  pub(super) fn on_persisted_inner(
-    &mut self,
-    id: PersistId,
-    can_drive_reconfig: impl FnOnce(usize) -> bool,
-    out: &mut Vec<Action>,
-  ) {
-    let Some(pending) = self.pending_persist.remove(&id) else {
-      return;
-    };
-    for slot in pending.slots {
-      if let Some(count) = self.unpersisted_slots.get_mut(&slot) {
-        if *count <= 1 {
-          self.unpersisted_slots.remove(&slot);
-        } else {
-          *count -= 1;
-        }
-      }
-    }
-    let mut check_drain = false;
-    let mut check_reconfig = false;
-    for effect in pending.effects {
-      match effect {
-        PersistEffect::Commits {
-          entries,
-          new_next_commit,
-        } => {
-          self.durable_next_commit_slot = self.durable_next_commit_slot.max(new_next_commit);
-          for (slot, key, payload) in entries {
-            self.live_proposals.remove(&key);
-            if let Some(cmd) = ConfigCmd::decode(&payload) {
-              if let Ok(Some(next_cfg)) = self.apply_committed_config_cmd(slot, cmd) {
-                self.on_committed_config_applied(next_cfg.effective_slot, out);
-                if self.snap_through.is_none_or(|s| slot > s) {
-                  out.push(Action::ConfigChanged(next_cfg));
-                }
-                check_reconfig = true;
-              }
-            } else if self.snap_through.is_none_or(|s| slot > s) {
-              out.push(Action::Commit { slot, key, payload });
-            }
-          }
-          if self.reconfig_state.is_some() {
-            check_reconfig = true;
-          }
-        }
-        PersistEffect::Compact { through } => {
-          if self.snap_through.is_none_or(|prev| through > prev) {
-            self.snap_through = Some(through);
-            self.prune_through(through, false, out);
-          }
-          if self.pending_snap_through == Some(through) {
-            self.pending_snap_through = None;
-          }
-        }
-        PersistEffect::InstallSnapshot(snap) => {
-          let through = snap.through_slot;
-          if self.snap_through.is_none_or(|prev| through > prev) {
-            self.snap_through = Some(through);
-          }
-          if self.pending_snap_through == Some(through) {
-            self.pending_snap_through = None;
-          }
-          let snap_next = through.0.saturating_add(1);
-          self.next_commit_slot = self.next_commit_slot.max(snap_next);
-          self.durable_next_commit_slot = self.durable_next_commit_slot.max(snap_next);
-          self.note_known_slot(through);
-          let mut cfg_changed = None;
-          if let Some(vc) = &snap.voter_cfg
-            && vc.cfg_epoch > self.committed_cfg.cfg_epoch
-            && vc.validate().is_ok()
-          {
-            self.install_committed_cfg(vc.clone());
-            cfg_changed = Some(vc.clone());
-          }
-          self.prune_through(through, true, out);
-          if let Some(vc) = cfg_changed {
-            self.on_committed_config_applied(vc.effective_slot, out);
-            out.push(Action::ConfigChanged(vc));
-          }
-          out.push(Action::SnapshotInstalled(snap));
-          check_drain = true;
-          check_reconfig = true;
-        }
-      }
-    }
-    if check_drain {
-      let mut buf = StepBuf::new(self.next_commit_slot);
-      self.drain_commit(&mut buf);
-      self.flush_step_buf(buf, out);
-    }
-    if check_reconfig {
-      let emitted_persists = out
-        .iter()
-        .filter(|act| matches!(act, Action::Persist { .. }))
-        .count();
-      if can_drive_reconfig(emitted_persists) {
-        self.try_drive_reconfig(out);
-      }
-    }
-  }
-
-  fn on_committed_config_applied(&mut self, effective_slot: Slot, out: &mut Vec<Action>) {
-    if !self.committed_cfg.is_voter(self.self_id) {
-      let mut drop_slots: Vec<Slot> = self
-        .proposer_map
-        .keys()
-        .copied()
-        .filter(|&s| s >= effective_slot)
-        .collect();
-      drop_slots.sort_unstable();
-      for s in drop_slots {
-        if let Some(p) = self.proposer_map.remove(&s) {
-          let own_key = p.own_key();
-          if self.live_proposals.remove(&own_key).is_some() {
-            out.push(Action::Dropped {
-              key: own_key,
-              slot: Some(s),
-              reason: super::types::DropReason::Fenced,
-            });
-          }
-        }
-      }
-      self.register_map.retain(|&s, _| s < effective_slot);
-    }
-  }
-
   pub(super) fn on_propose(
     &mut self,
     payload: Vec<u8>,
@@ -611,11 +488,19 @@ impl Replica {
       }));
       return;
     }
-    let entry_li: Vec<(Slot, Proposal)> = self
-      .decided_map
-      .range(from_slot..)
-      .map(|(&s, p)| (s, p.clone()))
-      .collect();
+    let mut entry_li: Vec<(Slot, Proposal)> = Vec::new();
+    let mut total_bytes = 0_usize;
+    for (&s, p) in self.decided_map.range(from_slot..) {
+      let est = 64_usize.saturating_add(p.payload.len());
+      if !entry_li.is_empty()
+        && (entry_li.len() >= MAX_CATCHUP_REPLY_ENTRIES
+          || total_bytes.saturating_add(est) > MAX_CATCHUP_REPLY_BYTES)
+      {
+        break;
+      }
+      total_bytes = total_bytes.saturating_add(est);
+      entry_li.push((s, p.clone()));
+    }
     if entry_li.is_empty() {
       return;
     }
@@ -645,6 +530,7 @@ impl Replica {
       });
       return;
     }
+    let before_commit = self.next_commit_slot;
     let mut buf = StepBuf::new(self.next_commit_slot);
     for (slot, prop) in entry_li {
       if self.snap_through.is_some_and(|s| slot <= s) {
@@ -662,6 +548,20 @@ impl Replica {
       }
     }
     self.drain_commit(&mut buf);
+    if self.next_commit_slot > before_commit
+      && self
+        .peer_committed
+        .get(&from)
+        .is_some_and(|&ps| ps.0 >= self.next_commit_slot)
+    {
+      buf.gated_env.push(Envelope {
+        from: self.self_id,
+        to: from,
+        msg: Msg::CatchUpReq {
+          from_slot: Slot(self.next_commit_slot),
+        },
+      });
+    }
     self.flush_step_buf(buf, out);
   }
 
@@ -713,49 +613,5 @@ impl Replica {
     if drive_reconfig {
       self.try_drive_reconfig(out);
     }
-  }
-
-  pub(super) fn on_install_snapshot(
-    &mut self,
-    snap: Snapshot,
-    out: &mut Vec<Action>,
-  ) -> ConsensusResult<()> {
-    if !snap.verify() {
-      return Err(ConsensusErr::CorruptSnapshot);
-    }
-    let min_local = self.next_commit_slot.max(
-      self
-        .pending_snap_through
-        .map_or(0, |s| s.0.saturating_add(1)),
-    );
-    if snap.through_slot.0 < min_local {
-      return Err(ConsensusErr::StaleSnapshot {
-        snap_slot: snap.through_slot,
-        local_slot: Slot(min_local),
-      });
-    }
-    let target_through = snap.through_slot;
-    let target_next = self
-      .next_commit_slot
-      .max(target_through.0.saturating_add(1));
-    self.pending_snap_through = Some(target_through);
-    let target_cfg = snap
-      .voter_cfg
-      .clone()
-      .unwrap_or_else(|| self.committed_cfg.clone());
-    let records = self.export_checkpoint_with_cfg(
-      Some(snap.clone()),
-      Some(target_through),
-      target_next,
-      target_cfg,
-    );
-    self.emit_persist(
-      PersistMode::Replace,
-      records,
-      Vec::new(),
-      vec![PersistEffect::InstallSnapshot(snap)],
-      out,
-    );
-    Ok(())
   }
 }
