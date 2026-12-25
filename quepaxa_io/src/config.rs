@@ -14,41 +14,10 @@ const KIND_JOINT: u8 = 1;
 const KIND_FINALIZE: u8 = 2;
 const KIND_NOOP: u8 = 3;
 
-const fn const_crc32(bytes: &[u8], len: usize) -> u32 {
-  let mut crc = 0xFFFF_FFFF_u32;
-  let mut i = 0;
-  while i < len {
-    crc ^= bytes[i] as u32;
-    let mut bit = 0;
-    while bit < 8 {
-      let mask = (crc & 1).wrapping_neg();
-      crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-      bit += 1;
-    }
-    i += 1;
-  }
-  !crc
-}
-
-const fn build_noop_frame() -> [u8; CFG_MAGIC.len() + 1 + 4] {
-  let mut frame = [0u8; CFG_MAGIC.len() + 1 + 4];
-  let mut i = 0;
-  while i < CFG_MAGIC.len() {
-    frame[i] = CFG_MAGIC[i];
-    i += 1;
-  }
-  frame[CFG_MAGIC.len()] = KIND_NOOP;
-  let body_end = CFG_MAGIC.len() + 1;
-  let crc = const_crc32(&frame, body_end);
-  let crc_bytes = crc.to_le_bytes();
-  frame[body_end] = crc_bytes[0];
-  frame[body_end + 1] = crc_bytes[1];
-  frame[body_end + 2] = crc_bytes[2];
-  frame[body_end + 3] = crc_bytes[3];
-  frame
-}
-
-const NOOP_FRAME: [u8; CFG_MAGIC.len() + 1 + 4] = build_noop_frame();
+// Fixed little-endian CRC32 IEEE checksum matching `durable::crc32(&NOOP_FRAME[..9])`.
+const NOOP_FRAME: [u8; CFG_MAGIC.len() + 1 + 4] = [
+  0, b'Q', b'P', b'X', b'C', b'F', b'G', b'1', KIND_NOOP, 0xEE, 0x6C, 0x20, 0x37,
+];
 
 /// Committed voting phase of the witness group.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,7 +175,7 @@ impl ConfigCmd {
   /// Returns `true` when `raw` decodes as a valid CRC32-verified [`ConfigCmd`].
   #[must_use]
   pub fn is_config_payload(raw: &[u8]) -> bool {
-    Self::decode(raw).is_some()
+    verify_ctrl_frame(raw).is_some_and(|(kind, body)| validate_ctrl_body(kind, body))
   }
 
   /// Encodes an internal gap-fill noop control frame using the consensus magic and CRC32 checksum.
@@ -229,7 +198,7 @@ impl ConfigCmd {
     };
     match kind {
       KIND_NOOP => body.is_empty(),
-      _ => decode_ctrl_body(kind, body).is_some(),
+      _ => validate_ctrl_body(kind, body),
     }
   }
 
@@ -270,6 +239,45 @@ fn verify_ctrl_frame(raw: &[u8]) -> Option<(u8, &[u8])> {
     return None;
   }
   Some((raw[CFG_MAGIC.len()], &raw[CFG_MAGIC.len() + 1..body_end]))
+}
+
+fn validate_ctrl_body(kind: u8, cur: &[u8]) -> bool {
+  if cur.len() < 8 {
+    return false;
+  }
+  let rest = &cur[8..];
+  match kind {
+    KIND_JOINT => validate_raw_node_li(rest)
+      .and_then(validate_raw_node_li)
+      .is_some_and(|tail| tail.is_empty()),
+    KIND_FINALIZE => validate_raw_node_li(rest).is_some_and(|tail| tail.is_empty()),
+    _ => false,
+  }
+}
+
+fn validate_raw_node_li(mut cur: &[u8]) -> Option<&[u8]> {
+  if cur.len() < 2 {
+    return None;
+  }
+  let cnt = usize::from(u16::from_le_bytes([cur[0], cur[1]]));
+  cur = &cur[2..];
+  if cnt == 0 || cnt > MAX_WITNESS_MEMBER || cur.len() < cnt * 8 {
+    return None;
+  }
+  let mut prev: Option<NodeId> = None;
+  for _ in 0..cnt {
+    let id = NodeId(u64::from_le_bytes([
+      cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
+    ]));
+    if let Some(prev_id) = prev
+      && prev_id >= id
+    {
+      return None;
+    }
+    prev = Some(id);
+    cur = &cur[8..];
+  }
+  Some(cur)
 }
 
 fn decode_ctrl_body(kind: u8, mut cur: &[u8]) -> Option<ConfigCmd> {

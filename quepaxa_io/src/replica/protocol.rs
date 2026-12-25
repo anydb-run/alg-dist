@@ -584,8 +584,9 @@ impl Replica {
     if !slot_cfg.is_voter(from) || req_cfg_epoch != slot_cfg.cfg_epoch {
       return;
     }
-    let (is_cfg_prop, cur_step, suppressed_cfg) = match self.proposer_map.get(&slot) {
+    let (is_gap_prop, is_cfg_prop, cur_step, suppressed_cfg) = match self.proposer_map.get(&slot) {
       Some(p) if p.cfg_epoch() == req_cfg_epoch => (
+        p.is_gap_proposer(),
         p.is_config_proposal(),
         p.step(),
         reply
@@ -598,18 +599,32 @@ impl Replica {
     if reply.req_step != cur_step || reply.step < cur_step {
       return;
     }
-    let phase0_cfg = cur_step.is_multiple_of(4)
+    let first_is_cfg = cur_step == FIRST_STEP
       && reply
         .first
         .as_ref()
         .is_some_and(|p| ConfigCmd::is_config_payload(&p.payload));
-    if phase0_cfg
+    if first_is_cfg
+      && is_gap_prop
       && !is_cfg_prop
       && reply.step == cur_step
       && !suppressed_cfg
       && self.has_slot_above(slot)
+      && let Some(hi) = self.lowest_higher_active_slot(slot)
+      && self
+        .proposer_map
+        .get_mut(&slot)
+        .is_some_and(|p| p.mark_higher_hint_sent(from))
     {
-      self.send_higher_slot_hint(from, slot, req_cfg_epoch, out);
+      out.push(Action::Send(Envelope {
+        from: self.self_id,
+        to: from,
+        msg: Msg::HigherSlotReject {
+          rejected_slot: slot,
+          higher_slot: hi,
+          cfg_epoch: req_cfg_epoch,
+        },
+      }));
       return;
     }
     let Some(proposer) = self.proposer_map.get_mut(&slot) else {

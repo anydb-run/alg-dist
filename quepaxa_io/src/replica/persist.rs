@@ -136,6 +136,11 @@ impl Replica {
       self.drain_commit(&mut buf);
       self.flush_step_buf(buf, out);
     }
+    for slot in cleared_slots {
+      if !self.fenced && self.pending_gap_slots.remove(&slot) {
+        self.drive_gap_slot(slot, out);
+      }
+    }
     if check_reconfig {
       let emitted_persists = out
         .iter()
@@ -143,11 +148,6 @@ impl Replica {
         .count();
       if can_drive_reconfig(emitted_persists) {
         self.try_drive_reconfig(out);
-      }
-    }
-    for slot in cleared_slots {
-      if !self.fenced && self.pending_gap_slots.remove(&slot) {
-        self.drive_gap_slot(slot, out);
       }
     }
   }

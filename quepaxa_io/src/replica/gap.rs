@@ -75,7 +75,11 @@ impl Replica {
       ReconfigStage::JointInFlight { slot } | ReconfigStage::FinalizeInFlight { slot } => slot,
       ReconfigStage::WaitingCatchup => return,
     };
-    if self.decided_map.contains_key(&blocked_slot) || !self.has_slot_above(blocked_slot) {
+    if blocked_slot.0 < self.next_commit_slot
+      || self.snap_through.is_some_and(|s| blocked_slot <= s)
+      || self.decided_map.contains_key(&blocked_slot)
+      || !self.has_slot_above(blocked_slot)
+    {
       return;
     }
     if self
@@ -89,11 +93,15 @@ impl Replica {
   }
 
   fn refresh_blocked_gap_filters(&mut self) {
+    let max_active = self.max_active_slot();
     let mut updates = Vec::new();
     for (&slot, proposer) in &self.proposer_map {
-      if !proposer.is_config_proposal() && proposer.step() == FIRST_STEP {
-        let filter = self.gap_cfg_filter(slot);
-        if filter != CfgFilter::None {
+      if proposer.is_gap_proposer()
+        && !proposer.is_config_proposal()
+        && proposer.step() == FIRST_STEP
+      {
+        let filter = self.gap_cfg_filter_with_max(slot, max_active);
+        if filter != CfgFilter::None && proposer.cfg_filter() != filter {
           updates.push((slot, filter));
         }
       }
@@ -106,6 +114,12 @@ impl Replica {
   }
 
   pub(super) fn abort_reconfig_at_slot(&mut self, blocked_slot: Slot, out: &mut Vec<Action>) {
+    if blocked_slot.0 < self.next_commit_slot
+      || self.snap_through.is_some_and(|s| blocked_slot <= s)
+      || self.decided_map.contains_key(&blocked_slot)
+    {
+      return;
+    }
     self.proposer_map.remove(&blocked_slot);
     let effective_slot = self.committed_cfg.effective_slot;
     if let Some(reconf) = &mut self.reconfig_state {
@@ -140,6 +154,7 @@ impl Replica {
     out: &mut Vec<Action>,
   ) {
     if higher_slot <= rejected_slot
+      || rejected_slot.0 < self.next_commit_slot
       || self.snap_through.is_some_and(|s| rejected_slot <= s)
       || self.decided_map.contains_key(&rejected_slot)
     {
@@ -149,21 +164,21 @@ impl Replica {
     if !slot_cfg.is_voter(from) || cfg_epoch != slot_cfg.cfg_epoch {
       return;
     }
-    let active_step = self
-      .proposer_map
-      .get(&rejected_slot)
-      .filter(|p| p.cfg_epoch() == cfg_epoch && p.is_config_proposal())
-      .map(SlotProposer::step)
-      .or_else(|| {
-        self
-          .register_map
-          .get(&rejected_slot)
-          .filter(|e| e.cfg_epoch == cfg_epoch && e.register.contains_config())
-          .map(|e| e.register.step)
-      });
-    let Some(step) = active_step else {
-      return;
+    let should_abort = match self.proposer_map.get(&rejected_slot) {
+      Some(p) if p.cfg_epoch() == cfg_epoch && p.is_config_proposal() => p.step() == FIRST_STEP,
+      Some(_) => return,
+      None => {
+        !self.aborted_cfg_slots.contains(&rejected_slot)
+          && self.register_map.get(&rejected_slot).is_some_and(|e| {
+            e.cfg_epoch == cfg_epoch
+              && e.register.contains_config()
+              && e.register.step == FIRST_STEP
+          })
+      }
     };
+    if !should_abort {
+      return;
+    }
     if higher_slot.0 < self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP) {
       self.note_known_slot(higher_slot);
     }
@@ -176,9 +191,7 @@ impl Replica {
         },
       }));
     }
-    if step == FIRST_STEP {
-      self.abort_reconfig_at_slot(rejected_slot, out);
-    }
+    self.abort_reconfig_at_slot(rejected_slot, out);
   }
 
   pub(super) fn send_higher_slot_hint(
@@ -203,8 +216,8 @@ impl Replica {
     }
   }
 
-  pub(super) fn gap_cfg_filter(&self, slot: Slot) -> CfgFilter {
-    if !self.has_slot_above(slot) && !self.aborted_cfg_slots.contains(&slot) {
+  fn gap_cfg_filter_with_max(&self, slot: Slot, max_active: Option<Slot>) -> CfgFilter {
+    if !max_active.is_some_and(|max| max > slot) && !self.aborted_cfg_slots.contains(&slot) {
       return CfgFilter::None;
     }
     if self.config_at(slot).preferred_leader() == Some(self.self_id)
@@ -214,6 +227,10 @@ impl Replica {
     } else {
       CfgFilter::SuppressFollower
     }
+  }
+
+  pub(super) fn gap_cfg_filter(&self, slot: Slot) -> CfgFilter {
+    self.gap_cfg_filter_with_max(slot, self.max_active_slot())
   }
 
   pub(super) fn drive_gap_slot(&mut self, slot: Slot, out: &mut Vec<Action>) {
@@ -275,6 +292,7 @@ impl Replica {
         return;
       }
     };
+    proposer.set_gap_proposer();
     proposer.set_cfg_filter(self.gap_cfg_filter(slot));
     self.proposer_map.insert(slot, proposer);
     self.gap_first_seen.remove(&slot);

@@ -120,6 +120,8 @@ pub struct SlotProposer {
   new_quorum: usize,
   role: ProposerRole,
   cfg_filter: CfgFilter,
+  is_gap: bool,
+  higher_hint_mask: u64,
   step: Step,
   own_key: ValueKey,
   working: Proposal,
@@ -127,6 +129,7 @@ pub struct SlotProposer {
   reply_count: usize,
   fast_path_ok: bool,
   best_first: Option<Proposal>,
+  best_non_cfg_first: Option<Proposal>,
   best_agg: Option<Proposal>,
   decided: bool,
 }
@@ -209,6 +212,8 @@ impl SlotProposer {
       new_quorum,
       role,
       cfg_filter: CfgFilter::None,
+      is_gap: false,
+      higher_hint_mask: 0,
       step: FIRST_STEP,
       own_key,
       working,
@@ -216,6 +221,7 @@ impl SlotProposer {
       reply_count: 0,
       fast_path_ok: false,
       best_first: None,
+      best_non_cfg_first: None,
       best_agg: None,
       decided: false,
     };
@@ -223,9 +229,61 @@ impl SlotProposer {
     Ok(proposer)
   }
 
+  #[inline]
+  pub(crate) const fn is_gap_proposer(&self) -> bool {
+    self.is_gap
+  }
+
+  #[inline]
+  pub(crate) const fn set_gap_proposer(&mut self) {
+    self.is_gap = true;
+  }
+
+  #[inline]
+  pub(crate) const fn cfg_filter(&self) -> CfgFilter {
+    self.cfg_filter
+  }
+
+  #[inline]
+  pub(crate) fn mark_higher_hint_sent(&mut self, from: NodeId) -> bool {
+    let Some(idx) = self.peer_index(from) else {
+      return false;
+    };
+    let bit = 1u64 << idx;
+    if (self.higher_hint_mask & bit) != 0 {
+      return false;
+    }
+    self.higher_hint_mask |= bit;
+    true
+  }
+
+  #[inline]
+  fn cmp_first_cand(&self, cand: &Proposal, cur: &Proposal) -> Ordering {
+    if self.step == FIRST_STEP && self.cfg_filter != CfgFilter::None {
+      let cur_noop = ConfigCmd::is_noop_payload(&cur.payload);
+      let new_noop = ConfigCmd::is_noop_payload(&cand.payload);
+      match (cur_noop, new_noop) {
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        _ => {}
+      }
+    }
+    cand.cmp(cur)
+  }
+
   pub(crate) fn set_cfg_filter(&mut self, filter: CfgFilter) {
+    if self.step != FIRST_STEP {
+      self.cfg_filter = CfgFilter::None;
+      return;
+    }
     self.cfg_filter = filter;
-    if self
+    if let Some(best_nc) = &self.best_non_cfg_first
+      && self.best_first.as_ref().is_none_or(|cur| {
+        self.is_suppressed_cfg(cur) || self.cmp_first_cand(best_nc, cur) == Ordering::Greater
+      })
+    {
+      self.best_first = Some(best_nc.clone());
+    } else if self
       .best_first
       .as_ref()
       .is_some_and(|p| self.is_suppressed_cfg(p))
@@ -339,7 +397,9 @@ impl SlotProposer {
     self.reply_count = 0;
     self.fast_path_ok = self.step == FIRST_STEP && is_leader;
     self.best_first = None;
+    self.best_non_cfg_first = None;
     self.best_agg = None;
+    self.higher_hint_mask = 0;
   }
 
   fn advance(&mut self, step: Step, rng: &mut PriorityRng) -> Progress {
@@ -347,6 +407,9 @@ impl SlotProposer {
       return Progress::Waiting;
     }
     self.step = step;
+    if step != FIRST_STEP {
+      self.cfg_filter = CfgFilter::None;
+    }
     self.prepare(rng);
     Progress::Advanced
   }
@@ -356,21 +419,28 @@ impl SlotProposer {
     let Some(prop) = cand else {
       return;
     };
+    if self.step == FIRST_STEP && !ConfigCmd::is_config_payload(&prop.payload) {
+      let replace_nc = match &self.best_non_cfg_first {
+        None => true,
+        Some(cur) => match (
+          ConfigCmd::is_noop_payload(&cur.payload),
+          ConfigCmd::is_noop_payload(&prop.payload),
+        ) {
+          (true, false) => true,
+          (false, true) => false,
+          _ => prop > *cur,
+        },
+      };
+      if replace_nc {
+        self.best_non_cfg_first = Some(prop.clone());
+      }
+    }
     if self.is_suppressed_cfg(&prop) {
       return;
     }
     let replace = match &self.best_first {
       None => true,
-      Some(cur) if self.cfg_filter != CfgFilter::None => {
-        let cur_noop = ConfigCmd::is_noop_payload(&cur.payload);
-        let new_noop = ConfigCmd::is_noop_payload(&prop.payload);
-        match (cur_noop, new_noop) {
-          (true, false) => true,
-          (false, true) => false,
-          _ => prop > *cur,
-        }
-      }
-      Some(cur) => prop > *cur,
+      Some(cur) => self.cmp_first_cand(&prop, cur) == Ordering::Greater,
     };
     if replace {
       self.best_first = Some(prop);
