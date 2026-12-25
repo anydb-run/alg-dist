@@ -30,6 +30,10 @@ impl Replica {
     let mut entry_li: Vec<(Slot, Proposal)> = Vec::new();
     let mut total_bytes = 0_usize;
     for (&s, p) in self.decided_map.range(from_slot..) {
+      // Enforce persist-before-send across a contiguous committed prefix.
+      if self.unpersisted_slots.contains_key(&s) {
+        break;
+      }
       let est = 64_usize.saturating_add(p.payload.len());
       if !entry_li.is_empty()
         && (entry_li.len() >= MAX_CATCHUP_REPLY_ENTRIES

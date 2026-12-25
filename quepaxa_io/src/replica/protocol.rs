@@ -133,14 +133,29 @@ impl Replica {
           register: entry.register.clone(),
         });
       }
-      let reply = Reply {
+      let mut reply = Reply {
         req_step,
         step: summary.step,
         first: summary.first,
         prev_agg: summary.prev_agg,
       };
+      let high_slot_blocked = req_step == FIRST_STEP
+        && reply.step == FIRST_STEP
+        && (self.has_slot_above(slot) || self.aborted_cfg_slots.contains(&slot));
       let progress = match self.proposer_map.get_mut(&slot) {
-        Some(p) => p.on_reply(self.self_id, reply, &mut self.rng),
+        Some(p) => {
+          // Guard local self-replies with the same high-slot ConfigCmd block as on_record_reply.
+          if high_slot_blocked
+            && !p.is_config_proposal()
+            && reply
+              .first
+              .as_ref()
+              .is_some_and(|first| ConfigCmd::is_config_payload(&first.payload))
+          {
+            reply.first = None;
+          }
+          p.on_reply(self.self_id, reply, &mut self.rng)
+        }
         None => break,
       };
       match progress {
@@ -504,7 +519,7 @@ impl Replica {
       return;
     }
     if let Some(cmd) = ConfigCmd::decode(&proposal.payload) {
-      if step == FIRST_STEP && self.has_slot_above(slot) {
+      if self.has_slot_above(slot) {
         let _ = self.send_higher_slot_hint(from, slot, req_cfg_epoch, out);
         self.drive_gap_slot(slot, out);
         return;
@@ -615,15 +630,11 @@ impl Replica {
       return;
     }
     if cur_step == FIRST_STEP && reply.step == FIRST_STEP && !proposer.is_config_proposal() {
-      let first_cfg_prio = reply
+      let has_cfg = reply
         .first
         .as_ref()
-        .filter(|p| ConfigCmd::is_config_payload(&p.payload))
-        .map(|p| p.priority);
-      if let Some(prio) = first_cfg_prio
-        && !proposer.is_suppressed_cfg_priority(prio)
-        && self.send_higher_slot_hint(from, slot, req_cfg_epoch, out)
-      {
+        .is_some_and(|p| ConfigCmd::is_config_payload(&p.payload));
+      if has_cfg && self.send_higher_slot_hint(from, slot, req_cfg_epoch, out) {
         return;
       }
     }

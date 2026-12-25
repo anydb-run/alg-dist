@@ -15,7 +15,6 @@ const MAX_PROPOSER_PEERS: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CfgFilter {
   None,
-  SuppressFollower,
   SuppressAll,
 }
 
@@ -120,11 +119,11 @@ pub struct SlotProposer {
   new_quorum: usize,
   role: ProposerRole,
   cfg_filter: CfgFilter,
-  is_gap: bool,
   step: Step,
   own_key: ValueKey,
   working: Proposal,
   reply_mask: u64,
+  first_cfg_mask: u64,
   reply_count: usize,
   fast_path_ok: bool,
   best_first: Option<Proposal>,
@@ -211,11 +210,11 @@ impl SlotProposer {
       new_quorum,
       role,
       cfg_filter: CfgFilter::None,
-      is_gap: false,
       step: FIRST_STEP,
       own_key,
       working,
       reply_mask: 0,
+      first_cfg_mask: 0,
       reply_count: 0,
       fast_path_ok: false,
       best_first: None,
@@ -225,11 +224,6 @@ impl SlotProposer {
     };
     proposer.prepare(rng);
     Ok(proposer)
-  }
-
-  #[inline]
-  pub(crate) const fn set_gap_proposer(&mut self) {
-    self.is_gap = true;
   }
 
   #[inline]
@@ -251,6 +245,9 @@ impl SlotProposer {
       return;
     }
     self.cfg_filter = filter;
+    if matches!(filter, CfgFilter::SuppressAll) {
+      self.first_cfg_mask = 0;
+    }
     if let Some(best_nc) = &self.best_non_cfg_first
       && self.best_first.as_ref().is_none_or(|cur| {
         self.is_suppressed_cfg(cur) || self.cmp_first_cand(best_nc, cur) == Ordering::Greater
@@ -267,15 +264,8 @@ impl SlotProposer {
   }
 
   #[inline]
-  pub(crate) const fn is_suppressed_cfg_priority(&self, priority: u64) -> bool {
-    if self.step != FIRST_STEP {
-      return false;
-    }
-    match self.cfg_filter {
-      CfgFilter::None => false,
-      CfgFilter::SuppressFollower => priority < LEADER_PRIORITY,
-      CfgFilter::SuppressAll => true,
-    }
+  const fn is_suppressed_cfg_priority(&self, _priority: u64) -> bool {
+    self.step == FIRST_STEP && matches!(self.cfg_filter, CfgFilter::SuppressAll)
   }
 
   #[inline]
@@ -312,6 +302,18 @@ impl SlotProposer {
       return true;
     }
     (self.reply_mask & self.new_mask).count_ones() as usize >= self.new_quorum
+  }
+
+  #[inline]
+  fn cfg_quorum_satisfied(&self) -> bool {
+    let old_ok = (self.first_cfg_mask & self.old_mask).count_ones() as usize >= self.old_quorum;
+    if !old_ok {
+      return false;
+    }
+    if self.new_quorum == 0 {
+      return true;
+    }
+    (self.first_cfg_mask & self.new_mask).count_ones() as usize >= self.new_quorum
   }
 
   /// Returns the proposer's current step.
@@ -375,6 +377,7 @@ impl SlotProposer {
       }
     }
     self.reply_mask = 0;
+    self.first_cfg_mask = 0;
     self.reply_count = 0;
     self.fast_path_ok = self.step == FIRST_STEP && is_leader;
     self.best_first = None;
@@ -399,7 +402,7 @@ impl SlotProposer {
     let Some(prop) = cand else {
       return;
     };
-    if self.is_gap && self.step == FIRST_STEP && !ConfigCmd::is_config_payload(&prop.payload) {
+    if self.step == FIRST_STEP && !ConfigCmd::is_config_payload(&prop.payload) {
       let replace_nc = match &self.best_non_cfg_first {
         None => true,
         Some(cur) => cmp_prefer_non_noop(&prop, cur) == Ordering::Greater,
@@ -442,7 +445,9 @@ impl SlotProposer {
         let Some(first) = reply.first else {
           return Progress::Waiting;
         };
-        self.working = first;
+        if !self.is_suppressed_cfg(&first) {
+          self.working = first;
+        }
         return self.advance(reply.step, rng);
       }
       Ordering::Less => return Progress::Waiting,
@@ -454,6 +459,14 @@ impl SlotProposer {
     }
     self.reply_mask |= bit;
     let phase = self.step % 4;
+    if self.step == FIRST_STEP
+      && reply
+        .first
+        .as_ref()
+        .is_some_and(|f| ConfigCmd::is_config_payload(&f.payload) && !self.is_suppressed_cfg(f))
+    {
+      self.first_cfg_mask |= bit;
+    }
     if self.step == FIRST_STEP && self.role == ProposerRole::Leader {
       let is_fast = reply
         .first
@@ -482,7 +495,18 @@ impl SlotProposer {
           self.decided = true;
           return Progress::Decided(self.working.clone());
         }
-        if let Some(best) = self.best_first.take() {
+        // Do not promote an unconfirmed ConfigCmd to step = 5 by mixing with NOOP replies.
+        let chosen = match self.best_first.take() {
+          Some(best)
+            if self.step == FIRST_STEP
+              && ConfigCmd::is_config_payload(&best.payload)
+              && !self.cfg_quorum_satisfied() =>
+          {
+            self.best_non_cfg_first.take()
+          }
+          other => other,
+        };
+        if let Some(best) = chosen {
           self.working = best;
         }
       }

@@ -7,6 +7,8 @@ mod ack;
 mod ar31_02;
 #[path = "ar31_regress/ar41_r4l4.rs"]
 mod ar41_r4l4;
+#[path = "ar31_regress/ar51.rs"]
+mod ar51;
 #[path = "common/cfg.rs"]
 mod cfg;
 

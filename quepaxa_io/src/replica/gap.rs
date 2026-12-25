@@ -226,15 +226,10 @@ impl Replica {
   }
 
   fn gap_cfg_filter_with_max(&self, slot: Slot, max_active: Option<Slot>) -> CfgFilter {
-    if !max_active.is_some_and(|max| max > slot) && !self.aborted_cfg_slots.contains(&slot) {
-      return CfgFilter::None;
-    }
-    if self.config_at(slot).preferred_leader() == Some(self.self_id)
-      && !self.decided_map.contains_key(&slot)
-    {
+    if max_active.is_some_and(|max| max > slot) || self.aborted_cfg_slots.contains(&slot) {
       CfgFilter::SuppressAll
     } else {
-      CfgFilter::SuppressFollower
+      CfgFilter::None
     }
   }
 
@@ -301,7 +296,6 @@ impl Replica {
         return;
       }
     };
-    proposer.set_gap_proposer();
     proposer.set_cfg_filter(self.gap_cfg_filter(slot));
     self.proposer_map.insert(slot, proposer);
     self.gap_first_seen.remove(&slot);
@@ -321,12 +315,13 @@ impl Replica {
     {
       return;
     }
-    let upper = max_active
+    let upper_excl = max_active
       .0
+      .saturating_add(1)
       .min(self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP));
     let stall_ticks = self.retransmit_tick.saturating_mul(2);
     let mut to_drive = Vec::new();
-    for raw in self.next_commit_slot..=upper {
+    for raw in self.next_commit_slot..upper_excl {
       let s = Slot(raw);
       if self.decided_map.contains_key(&s)
         || self.proposer_map.contains_key(&s)

@@ -592,7 +592,7 @@ fn r4l4_02_on_propose_enforces_max_pipeline_gap_window() {
 }
 
 #[test]
-fn r4l4_03_higher_step_config_req_not_rejected_and_accepted_directly() {
+fn r4l4_03_higher_step_config_req_rejected_when_higher_slot_exists() {
   let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
   let mut rep = Replica::new(cfg_for(b, &[a, b, c])).unwrap();
   let mut disk = Vec::new();
@@ -611,10 +611,6 @@ fn r4l4_03_higher_step_config_req_not_rejected_and_accepted_directly() {
     }))
     .unwrap();
   let _ = ack_all(&mut rep, dec1, &mut disk);
-  let seq_before = disk
-    .iter()
-    .filter(|r| matches!(r, PersistRecord::Seq { .. }))
-    .count();
 
   let joint_s5 = Proposal {
     priority: LEADER_PRIORITY,
@@ -638,26 +634,33 @@ fn r4l4_03_higher_step_config_req_not_rejected_and_accepted_directly() {
       },
     }))
     .unwrap();
-  let follow = ack_all(&mut rep, req_acts, &mut disk);
-  let envs = all_envelopes(&follow);
-  assert!(envs.iter().any(|env| matches!(
+  let direct_envs = all_envelopes(&req_acts);
+  assert!(direct_envs.iter().any(|env| matches!(
     &env.msg,
-    Msg::RecordReply {
+    Msg::CatchUpReply { entry_li, .. } if entry_li.iter().any(|(s, _)| *s == Slot(1))
+  )));
+  let follow = ack_all(&mut rep, req_acts, &mut disk);
+  let follow_envs = all_envelopes(&follow);
+  assert!(follow_envs.iter().any(|env| matches!(
+    &env.msg,
+    Msg::RecordReq {
       slot: Slot(0),
-      req_step: 5,
-      cfg_epoch: 0,
-      summary: Summary { step: 5, .. },
-    }
+      step: FIRST_STEP,
+      proposal,
+      ..
+    } if ConfigCmd::is_noop_payload(&proposal.payload)
   )));
-  assert!(!envs.iter().any(|env| matches!(
-    env.msg,
-    Msg::HigherSlotReject { .. } | Msg::CatchUpReply { .. } | Msg::RecordReq { .. }
-  )));
-  assert_eq!(
-    disk
+  assert!(
+    !direct_envs
       .iter()
-      .filter(|r| matches!(r, PersistRecord::Seq { .. }))
-      .count(),
-    seq_before
+      .chain(follow_envs.iter())
+      .any(|env| matches!(
+        &env.msg,
+        Msg::RecordReply {
+          slot: Slot(0),
+          req_step: 5,
+          ..
+        }
+      ))
   );
 }
