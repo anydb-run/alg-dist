@@ -188,3 +188,44 @@ fn warn_reload_cancels_drain_and_shuts_down() -> Void {
   let _default = platform();
   OK
 }
+
+#[test]
+fn drain_gate_wait_draining_wakes_on_begin_drain_without_polling() -> Void {
+  let gate = DrainGate::new();
+  let guard = gate.enter().expect("open gate must accept work");
+
+  let (waker, wake_cnt) = counting_waker();
+  let mut fut = pin!(gate.wait_draining());
+  assert!(poll_with(fut.as_mut(), &waker).is_pending());
+  // Polling again with the same waker must not duplicate waker notifications.
+  assert!(poll_with(fut.as_mut(), &waker).is_pending());
+  assert_eq!(wake_cnt.get(), 0);
+
+  // Entering draining wakes `wait_draining` immediately even while work is in flight.
+  gate.begin_drain();
+  assert_eq!(wake_cnt.get(), 1);
+  assert!(matches!(poll_with(fut.as_mut(), &waker), Poll::Ready(())));
+  assert_eq!(gate.in_flight(), 1);
+
+  // Already-draining gate resolves immediately without registering a waker.
+  let (waker2, wake_cnt2) = counting_waker();
+  let mut already = pin!(gate.wait_draining());
+  assert!(matches!(
+    poll_with(already.as_mut(), &waker2),
+    Poll::Ready(())
+  ));
+  assert_eq!(wake_cnt2.get(), 0);
+
+  // Canceling drain returns `wait_draining` to pending until the next `begin_drain`.
+  drop(guard);
+  gate.cancel_drain();
+  let mut reopened = pin!(gate.wait_draining());
+  assert!(poll_with(reopened.as_mut(), &waker2).is_pending());
+  gate.begin_drain();
+  assert_eq!(wake_cnt2.get(), 1);
+  assert!(matches!(
+    poll_with(reopened.as_mut(), &waker2),
+    Poll::Ready(())
+  ));
+  OK
+}
