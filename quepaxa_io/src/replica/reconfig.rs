@@ -7,7 +7,7 @@ use super::{
   types::{PendingReconfig, ReconfigStage, StepBuf},
 };
 use crate::{
-  config::{ConfigCmd, VoterConfig, VoterPhase, normalize_voter_li, union_sorted},
+  config::{ConfigCmd, VoterConfig, VoterPhase, normalize_voter_li},
   error::{ConsensusErr, ConsensusResult},
   msg::{Envelope, Msg},
   proposal::{Proposal, Slot, ValueKey},
@@ -38,21 +38,17 @@ impl Replica {
   /// Returns all peers requiring network communication (voters, pending config voters, and learners).
   #[must_use]
   pub fn comm_peer_li(&self) -> Vec<NodeId> {
-    let mut out = self.committed_cfg.voter_li();
+    self.collect_peer_li(self.committed_cfg.voter_li())
+  }
+
+  fn collect_peer_li(&self, mut out: Vec<NodeId>) -> Vec<NodeId> {
     if let Some(reconf) = &self.reconfig_state {
-      for &id in &reconf.target_li {
-        if out.binary_search(&id).is_err() {
-          out.push(id);
-        }
-      }
+      out.extend_from_slice(&reconf.target_li);
     }
-    for &id in &self.learner_set {
-      if out.binary_search(&id).is_err() {
-        out.push(id);
-      }
-    }
+    out.extend(self.learner_set.iter().copied());
     out.retain(|&id| id != self.self_id);
     out.sort_unstable();
+    out.dedup();
     out
   }
 
@@ -471,17 +467,7 @@ impl Replica {
   }
 
   pub(super) fn broadcast_peer_li(&self, slot_cfg: &VoterConfig) -> Vec<NodeId> {
-    let mut out = slot_cfg.voter_li();
-    for &id in &self.learner_set {
-      if out.binary_search(&id).is_err() {
-        out.push(id);
-      }
-    }
-    if let Some(reconf) = &self.reconfig_state {
-      out = union_sorted(&out, &reconf.target_li);
-    }
-    out.retain(|&id| id != self.self_id);
-    out
+    self.collect_peer_li(slot_cfg.voter_li())
   }
 }
 

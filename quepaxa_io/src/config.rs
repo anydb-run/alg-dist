@@ -1,6 +1,5 @@
 //! Witness voter configuration, intersecting quorum state, and log-persisted reconfig commands.
 
-use ihash::{HashSet, HashSetExt};
 use memento_hash::NodeId;
 
 use crate::{
@@ -86,7 +85,7 @@ impl VoterConfig {
   pub fn voter_li(&self) -> Vec<NodeId> {
     match &self.phase {
       VoterPhase::Single { voter_li } => voter_li.clone(),
-      VoterPhase::Joint { old_li, new_li } => union_sorted(old_li, new_li),
+      VoterPhase::Joint { old_li, new_li } => union_node_li(old_li, new_li),
     }
   }
 
@@ -251,12 +250,7 @@ pub(crate) fn normalize_voter_li(mut raw: Vec<NodeId>) -> ConsensusResult<Vec<No
     return Err(ConsensusErr::InvalidMemberSet);
   }
   raw.sort_unstable();
-  let mut seen = HashSet::with_capacity(raw.len());
-  for &id in &raw {
-    if !seen.insert(id) {
-      return Err(ConsensusErr::InvalidMemberSet);
-    }
-  }
+  validate_sorted_unique(&raw)?;
   Ok(raw)
 }
 
@@ -272,15 +266,12 @@ fn validate_sorted_unique(li: &[NodeId]) -> ConsensusResult<()> {
   Ok(())
 }
 
-pub(crate) fn union_sorted(a: &[NodeId], b: &[NodeId]) -> Vec<NodeId> {
+pub(crate) fn union_node_li(a: &[NodeId], b: &[NodeId]) -> Vec<NodeId> {
   let mut out = Vec::with_capacity(a.len() + b.len());
   out.extend_from_slice(a);
-  for &id in b {
-    if a.binary_search(&id).is_err() {
-      out.push(id);
-    }
-  }
+  out.extend_from_slice(b);
   out.sort_unstable();
+  out.dedup();
   out
 }
 

@@ -3,7 +3,7 @@
 use memento_hash::NodeId;
 
 use crate::{
-  config::union_sorted,
+  config::union_node_li,
   proposal::{FIRST_STEP, LEADER_PRIORITY, MAX_STEP, PriorityRng, Proposal, Step, ValueKey},
 };
 
@@ -275,8 +275,7 @@ impl SlotProposer {
         (peer_li.clone(), q, 0, om, ov, 0, Vec::new())
       }
       QuorumSpec::Joint { old_li, new_li } => {
-        let mut all = union_sorted(old_li, new_li);
-        all.sort_unstable();
+        let all = union_node_li(old_li, new_li);
         let oq = old_li.len() / 2 + 1;
         let nq = new_li.len() / 2 + 1;
         let (om, ov) = build_group_mask(&all, old_li);
