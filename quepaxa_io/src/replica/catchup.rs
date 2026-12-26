@@ -108,7 +108,6 @@ impl Replica {
       });
     }
     self.flush_step_buf(buf, out);
-    self.abort_blocked_reconfig_proposals(out);
   }
 
   pub(super) fn heartbeat_committed_slot(&self) -> Option<Slot> {
@@ -122,12 +121,12 @@ impl Replica {
 
   pub(super) fn on_tick_inner(&mut self, drive_reconfig: bool, out: &mut Vec<Action>) {
     self.tick_now = self.tick_now.saturating_add(1);
-    if self.tick_now.is_multiple_of(self.retransmit_tick)
-      && self.committed_cfg.is_voter(self.self_id)
-    {
+    if self.tick_now.is_multiple_of(self.retransmit_tick) {
       let mut env_li = Vec::new();
       for (&slot, proposer) in &self.proposer_map {
-        if self.unpersisted_slots.contains_key(&slot) {
+        if self.unpersisted_slots.contains_key(&slot)
+          || !self.config_at(slot).is_voter(self.self_id)
+        {
           continue;
         }
         self.emit_proposer_req(slot, proposer, &mut env_li);

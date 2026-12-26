@@ -102,7 +102,7 @@ impl SimCluster {
         Action::Commit { slot, payload, .. } => {
           self.log_map.entry(node).or_default().push((slot, payload));
         }
-        Action::Skip { .. } | Action::ConfigChanged(_) => {}
+        Action::Skip { .. } | Action::ConfigChanged { .. } => {}
         Action::SnapshotInstalled(snap) => {
           self.installed_snap_map.entry(node).or_default().push(snap);
         }
@@ -486,6 +486,7 @@ fn heartbeat_and_commit_wait_for_persistence() -> Void {
     priority: quepaxa_io::LEADER_PRIORITY,
     key: ValueKey {
       origin: NodeId(1),
+      incarnation: 1,
       seq: 1,
     },
     payload: b"slot-0".to_vec(),

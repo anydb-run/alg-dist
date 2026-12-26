@@ -20,4 +20,4 @@ pub use proposal::{
 };
 pub use proposer::{Progress, ProposerRole, QuorumSpec, Reply, SlotProposer};
 pub use register::{Register, Summary};
-pub use replica::{Action, ConsensusCfg, DropReason, Input, MAX_WITNESS_MEMBER, Replica};
+pub use replica::{Action, CFG_LAG, ConsensusCfg, DropReason, Input, MAX_WITNESS_MEMBER, Replica};

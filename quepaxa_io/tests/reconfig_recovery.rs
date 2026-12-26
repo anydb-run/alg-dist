@@ -25,6 +25,7 @@ fn spoof_votes_from(
     priority: LEADER_PRIORITY,
     key: ValueKey {
       origin: from,
+      incarnation: 0,
       seq: 999,
     },
     payload: b"rogue-vote".to_vec(),

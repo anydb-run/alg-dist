@@ -134,7 +134,7 @@ impl CrashCluster {
         Action::Commit { slot, payload, .. } => self.record_commit(node, slot, payload),
         Action::Skip { .. }
         | Action::SnapshotInstalled(_)
-        | Action::ConfigChanged(_)
+        | Action::ConfigChanged { .. }
         | Action::Dropped { .. }
         | Action::NeedSnapshot { .. } => {}
       }

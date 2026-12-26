@@ -53,6 +53,7 @@ impl Replica {
     let role = self.proposer_role_for_slot(slot);
     let key = ValueKey {
       origin: self.self_id,
+      incarnation: self.incarnation,
       seq,
     };
     let value = Proposal {
@@ -68,6 +69,11 @@ impl Replica {
       self.live_proposals.insert(key, Some(slot));
     }
     let mut buf = StepBuf::new(self.next_commit_slot);
+    if !self.incarnation_persisted {
+      buf
+        .dur_rec
+        .push(PersistRecord::Incarnation(self.incarnation));
+    }
     buf.dur_rec.push(PersistRecord::Seq {
       next_seq: self.next_seq,
     });
@@ -93,7 +99,11 @@ impl Replica {
     if ConfigCmd::is_reserved_payload(&payload) {
       return Err(ConsensusErr::InvalidConfig);
     }
-    if self.has_uncommitted_config() || self.is_reconfig_draining() {
+    let slot = self.next_open_slot();
+    if self.has_uncommitted_config()
+      || (self.has_pending_effective_config() && slot >= self.latest_cfg().effective_slot)
+      || self.is_reconfig_draining()
+    {
       return Err(ConsensusErr::ReconfigInProgress);
     }
     self
@@ -133,29 +143,14 @@ impl Replica {
           register: entry.register.clone(),
         });
       }
-      let mut reply = Reply {
+      let reply = Reply {
         req_step,
         step: summary.step,
         first: summary.first,
         prev_agg: summary.prev_agg,
       };
-      let high_slot_blocked = req_step == FIRST_STEP
-        && reply.step == FIRST_STEP
-        && (self.has_slot_above(slot) || self.aborted_cfg_slots.contains(&slot));
       let progress = match self.proposer_map.get_mut(&slot) {
-        Some(p) => {
-          // Guard local self-replies with the same high-slot ConfigCmd block as on_record_reply.
-          if high_slot_blocked
-            && !p.is_config_proposal()
-            && reply
-              .first
-              .as_ref()
-              .is_some_and(|first| ConfigCmd::is_config_payload(&first.payload))
-          {
-            reply.first = None;
-          }
-          p.on_reply(self.self_id, reply, &mut self.rng)
-        }
+        Some(p) => p.on_reply(self.self_id, reply, &mut self.rng),
         None => break,
       };
       match progress {
@@ -264,9 +259,9 @@ impl Replica {
     let is_cfg_prop = ConfigCmd::is_config_payload(&proposal.payload);
     self.notify_preempted_if_lost(slot, proposal.key, is_cfg_prop, &mut buf.pre_act);
     self.register_map.remove(&slot);
-    self.aborted_cfg_slots.remove(&slot);
     self.pending_gap_slots.remove(&slot);
     self.note_known_slot(slot);
+    self.note_origin_key(proposal.key);
     self.decided_map.insert(slot, proposal.clone());
     buf.dur_rec.push(PersistRecord::Decided {
       slot,
@@ -383,10 +378,6 @@ impl Replica {
         let mut buf = StepBuf::new(self.next_commit_slot);
         self.finish_decision(slot, proposal, false, &mut buf);
         self.flush_step_buf(buf, out);
-        if self.fenced {
-          return;
-        }
-        self.abort_blocked_reconfig_proposals(out);
       }
       Msg::CatchUpReq { from_slot } => {
         if !self.comm_peer_contains(env.from) {
@@ -426,13 +417,6 @@ impl Replica {
           }
         }
         self.try_drive_reconfig(out);
-      }
-      Msg::HigherSlotReject {
-        rejected_slot,
-        higher_slot,
-        cfg_epoch,
-      } => {
-        self.on_higher_slot_reject(env.from, rejected_slot, higher_slot, cfg_epoch, out);
       }
     }
   }
@@ -506,37 +490,37 @@ impl Replica {
       }));
       return;
     }
-    if !self.committed_cfg.is_voter(self.self_id) {
+    if !slot_cfg.is_voter(self.self_id) {
       return;
     }
     if !(FIRST_STEP..=MAX_STEP).contains(&step) || proposal.payload.len() > self.max_payload_byte {
       return;
     }
+    if self.is_stale_incarnation_key(proposal.key) {
+      return;
+    }
     if slot.0 >= self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP) {
       return;
     }
-    if self.uncommitted_config_slot_below(slot) {
+    if let Some(cmd) = ConfigCmd::decode(&proposal.payload)
+      && !self.validate_incoming_config_cmd(slot, &cmd)
+    {
+      let latest = self.latest_cfg();
+      if cmd.cfg_epoch() <= latest.cfg_epoch
+        && latest.effective_slot.0 > 0
+        && self.comm_peer_contains(from)
+      {
+        self.on_catch_up_req(
+          from,
+          Slot(
+            self
+              .next_commit_slot
+              .min(latest.effective_slot.0.saturating_sub(1)),
+          ),
+          out,
+        );
+      }
       return;
-    }
-    if let Some(cmd) = ConfigCmd::decode(&proposal.payload) {
-      if self.has_slot_above(slot) {
-        let _ = self.send_higher_slot_hint(from, slot, req_cfg_epoch, out);
-        self.drive_gap_slot(slot, out);
-        return;
-      }
-      if !self.validate_incoming_config_cmd(slot, &cmd) {
-        if cmd.cfg_epoch() <= self.committed_cfg.cfg_epoch
-          && self.committed_cfg.effective_slot.0 > 0
-          && self.comm_peer_contains(from)
-        {
-          self.on_catch_up_req(
-            from,
-            Slot(self.committed_cfg.effective_slot.0.saturating_sub(1)),
-            out,
-          );
-        }
-        return;
-      }
     }
 
     if self
@@ -552,10 +536,6 @@ impl Replica {
       && !self.proposer_map.contains_key(&slot)
     {
       self.gap_first_seen.entry(slot).or_insert(self.tick_now);
-    }
-    self.abort_blocked_reconfig_proposals(out);
-    if self.fenced {
-      return;
     }
     let entry = self
       .register_map
@@ -619,7 +599,7 @@ impl Replica {
     if !slot_cfg.is_voter(from) || req_cfg_epoch != slot_cfg.cfg_epoch {
       return;
     }
-    let Some(proposer) = self.proposer_map.get(&slot) else {
+    let Some(proposer) = self.proposer_map.get_mut(&slot) else {
       return;
     };
     if proposer.cfg_epoch() != req_cfg_epoch {
@@ -629,18 +609,6 @@ impl Replica {
     if reply.req_step != cur_step || reply.step < cur_step {
       return;
     }
-    if cur_step == FIRST_STEP && reply.step == FIRST_STEP && !proposer.is_config_proposal() {
-      let has_cfg = reply
-        .first
-        .as_ref()
-        .is_some_and(|p| ConfigCmd::is_config_payload(&p.payload));
-      if has_cfg && self.send_higher_slot_hint(from, slot, req_cfg_epoch, out) {
-        return;
-      }
-    }
-    let Some(proposer) = self.proposer_map.get_mut(&slot) else {
-      return;
-    };
     let progress = proposer.on_reply(from, reply, &mut self.rng);
     let mut buf = StepBuf::new(self.next_commit_slot);
     match progress {

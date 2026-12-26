@@ -119,7 +119,7 @@ impl VoterConfig {
 /// Reconfiguration command replicated inside the consensus log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigCmd {
-  /// Transitions from `old_li` to `Joint { old_li, new_li }` starting at `slot + 1`.
+  /// Transitions from `old_li` to `Joint { old_li, new_li }` starting at `slot + CFG_LAG`.
   Joint {
     /// Target configuration epoch (`cur_epoch + 1`).
     cfg_epoch: u64,
@@ -128,7 +128,7 @@ pub enum ConfigCmd {
     /// Target voter set.
     new_li: Vec<NodeId>,
   },
-  /// Finalizes `Joint` into `Single { new_li }` starting at `slot + 1`.
+  /// Finalizes `Joint` into `Single { new_li }` starting at `slot + CFG_LAG`.
   Finalize {
     /// Target configuration epoch (`cur_epoch + 1`).
     cfg_epoch: u64,

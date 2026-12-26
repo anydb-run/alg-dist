@@ -75,9 +75,15 @@ fn rl4_01_checkpoint_before_reconfig_recovers_higher_wal_epochs_and_rejects_tamp
       new_li: vec![a, b, d],
     },
   };
+  let fin_slot = 4u64;
+  let fin_eff = fin_slot + quepaxa_io::CFG_LAG;
   let fin_prop = Proposal {
     priority: 0,
-    key: ValueKey { origin: a, seq: 9 },
+    key: ValueKey {
+      origin: a,
+      incarnation: 0,
+      seq: 9,
+    },
     payload: ConfigCmd::Finalize {
       cfg_epoch: 2,
       new_li: vec![a, b, d],
@@ -99,28 +105,32 @@ fn rl4_01_checkpoint_before_reconfig_recovers_higher_wal_epochs_and_rejects_tamp
       slot: Slot(3),
       proposal: Proposal {
         priority: 0,
-        key: ValueKey { origin: a, seq: 8 },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 8,
+        },
         payload: b"normal-slot-3".to_vec(),
       },
     },
     PersistRecord::Decided {
-      slot: Slot(4),
+      slot: Slot(fin_slot),
       proposal: fin_prop,
     },
     PersistRecord::CommitFrontier {
-      next_commit_slot: 5,
+      next_commit_slot: fin_eff + 1,
     },
   ];
   let recovered = Replica::recover(cfg_for(a, &[a, b, c]), &records_ep1_then_fin, 20)?;
   assert_eq!(recovered.committed_cfg().cfg_epoch, 2);
   assert_eq!(recovered.member_li(), &[a, b, d]);
-  assert_eq!(recovered.config_at(Slot(4)).cfg_epoch, 1);
-  assert_eq!(recovered.config_at(Slot(5)).cfg_epoch, 2);
+  assert_eq!(recovered.config_at(Slot(fin_eff - 1)).cfg_epoch, 1);
+  assert_eq!(recovered.config_at(Slot(fin_eff)).cfg_epoch, 2);
 
   // 3. Negative controls: tampered Meta voter_cfg still fails with MemberMismatch.
   let bad_equal_cfg = VoterConfig {
     cfg_epoch: 2,
-    effective_slot: Slot(5),
+    effective_slot: Slot(fin_eff),
     phase: VoterPhase::Single {
       voter_li: vec![a, b, c],
     },
@@ -167,6 +177,7 @@ fn rl4_03_record_req_advances_known_slot_preserving_fast_path_and_heals_after_st
           priority: 10,
           key: ValueKey {
             origin: n2,
+            incarnation: 0,
             seq: slot_idx,
           },
           payload: format!("n2-slot-{slot_idx}").into_bytes(),
@@ -469,6 +480,7 @@ fn r2l4_02_snapshot_voter_cfg_bounds_and_min_step_rejection() -> Void {
           priority: LEADER_PRIORITY - 1,
           key: ValueKey {
             origin: b,
+            incarnation: 0,
             seq: u64::from(bad_step) + 1,
           },
           payload: b"sub-first-step".to_vec(),
@@ -490,7 +502,11 @@ fn r2l4_02_snapshot_voter_cfg_bounds_and_min_step_rejection() -> Void {
       cfg_epoch: 0,
       proposal: Proposal {
         priority: 7,
-        key: ValueKey { origin: c, seq: 1 },
+        key: ValueKey {
+          origin: c,
+          incarnation: 0,
+          seq: 1,
+        },
         payload: b"valid-first-step".to_vec(),
       },
     },

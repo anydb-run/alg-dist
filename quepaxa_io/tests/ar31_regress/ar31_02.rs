@@ -23,7 +23,11 @@ fn ar31_02_step8_non_cfg_proposer_accepts_same_step_joint_reply_without_hint() {
         slot: Slot(1),
         proposal: Proposal {
           priority: LEADER_PRIORITY,
-          key: ValueKey { origin: a, seq: 1 },
+          key: ValueKey {
+            origin: a,
+            incarnation: 0,
+            seq: 1,
+          },
           payload: b"slot1-above".to_vec(),
         },
       },
@@ -33,12 +37,20 @@ fn ar31_02_step8_non_cfg_proposer_accepts_same_step_joint_reply_without_hint() {
 
   let foreign = Proposal {
     priority: LEADER_PRIORITY - 2,
-    key: ValueKey { origin: c, seq: 2 },
+    key: ValueKey {
+      origin: c,
+      incarnation: 0,
+      seq: 2,
+    },
     payload: b"contender-op".to_vec(),
   };
   let alt = Proposal {
     priority: LEADER_PRIORITY - 1,
-    key: ValueKey { origin: a, seq: 3 },
+    key: ValueKey {
+      origin: a,
+      incarnation: 0,
+      seq: 3,
+    },
     payload: b"alt-op".to_vec(),
   };
   for (s, first, prev_agg) in [
@@ -71,7 +83,11 @@ fn ar31_02_step8_non_cfg_proposer_accepts_same_step_joint_reply_without_hint() {
   // emitting CatchUpReply or HigherSlotReject.
   let joint = Proposal {
     priority: LEADER_PRIORITY,
-    key: ValueKey { origin: a, seq: 9 },
+    key: ValueKey {
+      origin: a,
+      incarnation: 0,
+      seq: 9,
+    },
     payload: ConfigCmd::Joint {
       cfg_epoch: 1,
       old_li: vec![a, b, c],
@@ -97,11 +113,10 @@ fn ar31_02_step8_non_cfg_proposer_accepts_same_step_joint_reply_without_hint() {
     .unwrap();
   let envs = all_envelopes(&step8_acts);
   assert!(
-    !envs.iter().any(|e| matches!(
-      e.msg,
-      Msg::CatchUpReply { .. } | Msg::HigherSlotReject { .. }
-    )),
-    "step = 8 non-cfg proposer must not reject or amplify CatchUpReply: {envs:?}"
+    !envs
+      .iter()
+      .any(|e| matches!(e.msg, Msg::CatchUpReply { .. })),
+    "step = 8 non-cfg proposer must not amplify CatchUpReply: {envs:?}"
   );
   let _ = ack_all(&mut rep, step8_acts, &mut disk);
 
@@ -133,7 +148,7 @@ fn ar31_02_step8_non_cfg_proposer_accepts_same_step_joint_reply_without_hint() {
   assert!(
     committed
       .iter()
-      .any(|act| matches!(act, Action::ConfigChanged(_))),
+      .any(|act| matches!(act, Action::ConfigChanged { .. })),
     "step = 8 proposer must advance and commit Joint at Slot(0), got {committed:?}"
   );
   assert!(rep.committed_slot() >= Some(Slot(1)));
@@ -156,7 +171,11 @@ fn ar31_02_step8_strictly_selects_highest_priority_regardless_of_noop() {
         cfg_epoch: 0,
         proposal: Proposal {
           priority: 100,
-          key: ValueKey { origin: c, seq: 1 },
+          key: ValueKey {
+            origin: c,
+            incarnation: 0,
+            seq: 1,
+          },
           payload: b"v1".to_vec(),
         },
       },
@@ -171,7 +190,11 @@ fn ar31_02_step8_strictly_selects_highest_priority_regardless_of_noop() {
         slot: Slot(1),
         proposal: Proposal {
           priority: LEADER_PRIORITY,
-          key: ValueKey { origin: a, seq: 1 },
+          key: ValueKey {
+            origin: a,
+            incarnation: 0,
+            seq: 1,
+          },
           payload: b"above".to_vec(),
         },
       },
@@ -179,7 +202,7 @@ fn ar31_02_step8_strictly_selects_highest_priority_regardless_of_noop() {
     .unwrap();
   let _ = ack_all(&mut rep, dec1, &mut disk);
 
-  // Wait > 2 * retransmit_tick to start gap NOOP proposer on Slot(0) with cfg_filter = SuppressFollower.
+  // Wait > 2 * retransmit_tick to start gap proposer on Slot(0).
   for _ in 0..5 {
     let t_acts = rep.step(Input::Tick).unwrap();
     let _ = ack_all(&mut rep, t_acts, &mut disk);
@@ -188,12 +211,20 @@ fn ar31_02_step8_strictly_selects_highest_priority_regardless_of_noop() {
   // Advance gap proposer from step 4 -> 5 -> 6 -> 7 -> 8 with contender v1.
   let v1_mid = Proposal {
     priority: 100,
-    key: ValueKey { origin: c, seq: 1 },
+    key: ValueKey {
+      origin: c,
+      incarnation: 0,
+      seq: 1,
+    },
     payload: b"v1".to_vec(),
   };
   let alt = Proposal {
     priority: 200,
-    key: ValueKey { origin: d, seq: 2 },
+    key: ValueKey {
+      origin: d,
+      incarnation: 0,
+      seq: 2,
+    },
     payload: b"alt".to_vec(),
   };
   for (s, first_p, prev) in [
@@ -227,12 +258,20 @@ fn ar31_02_step8_strictly_selects_highest_priority_regardless_of_noop() {
   // Standard Algorithm 4 max(first) must choose NOOP over both Joint and alt, never demoting NOOP.
   let noop_hi = Proposal {
     priority: LEADER_PRIORITY,
-    key: ValueKey { origin: b, seq: 9 },
+    key: ValueKey {
+      origin: b,
+      incarnation: 0,
+      seq: 9,
+    },
     payload: ConfigCmd::encode_noop(),
   };
   let joint_lo = Proposal {
     priority: LEADER_PRIORITY - 1,
-    key: ValueKey { origin: a, seq: 10 },
+    key: ValueKey {
+      origin: a,
+      incarnation: 0,
+      seq: 10,
+    },
     payload: ConfigCmd::Joint {
       cfg_epoch: 1,
       old_li: vec![a, b, c, d, e],
@@ -290,7 +329,7 @@ fn ar31_02_step8_strictly_selects_highest_priority_regardless_of_noop() {
 }
 
 #[test]
-fn ar31_02_gap_proposer_retains_valid_v1_after_joint_and_delayed_suppress_follower() {
+fn ar61_01_gap_proposer_adopts_highest_priority_joint_without_suppression() {
   let (a, b, c, d, e, f, g) = (
     NodeId(1),
     NodeId(2),
@@ -303,8 +342,7 @@ fn ar31_02_gap_proposer_retains_valid_v1_after_joint_and_delayed_suppress_follow
   let mut rep = Replica::new(cfg_for(b, &[a, b, c, d, e, f, g])).unwrap();
   let mut disk = Vec::new();
 
-  // Seed register_map[0] with NOOP so drive_gap_slot initializes working = NOOP while
-  // cfg_filter == None (no higher active slot yet).
+  // Seed register_map[0] with NOOP so drive_gap_slot initializes working = NOOP.
   let r0 = rep
     .step(Input::Msg(Envelope {
       from: c,
@@ -315,7 +353,11 @@ fn ar31_02_gap_proposer_retains_valid_v1_after_joint_and_delayed_suppress_follow
         cfg_epoch: 0,
         proposal: Proposal {
           priority: 10,
-          key: ValueKey { origin: c, seq: 10 },
+          key: ValueKey {
+            origin: c,
+            incarnation: 0,
+            seq: 10,
+          },
           payload: ConfigCmd::encode_noop(),
         },
       },
@@ -323,14 +365,17 @@ fn ar31_02_gap_proposer_retains_valid_v1_after_joint_and_delayed_suppress_follow
     .unwrap();
   let _ = ack_all(&mut rep, r0, &mut disk);
 
-  // Start gap proposer at Slot(0) while cfg_filter == None (`working` is NOOP).
   for _ in 0..5 {
     let t_acts = rep.step(Input::Tick).unwrap();
     let _ = ack_all(&mut rep, t_acts, &mut disk);
   }
 
-  // Receive (500, valid-v1) first, then higher-priority (900, Joint) while cfg_filter == None.
-  let v1_key = ValueKey { origin: c, seq: 11 };
+  // Receive (500, valid-v1) first, then higher-priority (900, Joint), then Slot(1) Decided.
+  let v1_key = ValueKey {
+    origin: c,
+    incarnation: 0,
+    seq: 11,
+  };
   let rc_v1 = rep
     .step(Input::Msg(Envelope {
       from: c,
@@ -353,15 +398,21 @@ fn ar31_02_gap_proposer_retains_valid_v1_after_joint_and_delayed_suppress_follow
     .unwrap();
   let _ = ack_all(&mut rep, rc_v1, &mut disk);
 
+  let joint_payload = ConfigCmd::Joint {
+    cfg_epoch: 1,
+    old_li: vec![a, b, c, d, e, f, g],
+    new_li: vec![a, b, c, d, e, f],
+  }
+  .encode();
+  let joint_key = ValueKey {
+    origin: a,
+    incarnation: 0,
+    seq: 12,
+  };
   let joint_900 = Proposal {
     priority: 900,
-    key: ValueKey { origin: a, seq: 12 },
-    payload: ConfigCmd::Joint {
-      cfg_epoch: 1,
-      old_li: vec![a, b, c, d, e, f, g],
-      new_li: vec![a, b, c, d, e, f],
-    }
-    .encode(),
+    key: joint_key,
+    payload: joint_payload.clone(),
   };
   let rd = rep
     .step(Input::Msg(Envelope {
@@ -381,7 +432,7 @@ fn ar31_02_gap_proposer_retains_valid_v1_after_joint_and_delayed_suppress_follow
     .unwrap();
   let _ = ack_all(&mut rep, rd, &mut disk);
 
-  // Now learn higher active Slot(1), triggering refresh_blocked_gap_filters -> SuppressFollower.
+  // Higher active Slot(1) must NOT suppress (900, Joint) in FIRST_STEP max(first).
   let dec1 = rep
     .step(Input::Msg(Envelope {
       from: e,
@@ -390,7 +441,11 @@ fn ar31_02_gap_proposer_retains_valid_v1_after_joint_and_delayed_suppress_follow
         slot: Slot(1),
         proposal: Proposal {
           priority: LEADER_PRIORITY,
-          key: ValueKey { origin: e, seq: 20 },
+          key: ValueKey {
+            origin: e,
+            incarnation: 0,
+            seq: 20,
+          },
           payload: b"slot1-op".to_vec(),
         },
       },
@@ -398,7 +453,7 @@ fn ar31_02_gap_proposer_retains_valid_v1_after_joint_and_delayed_suppress_follow
     .unwrap();
   let _ = ack_all(&mut rep, dec1, &mut disk);
 
-  // 4th vote (NOOP) completes FIRST_STEP quorum: proposer must propose valid-v1, not fall back to NOOP.
+  // 4th vote (NOOP) completes FIRST_STEP quorum: Algorithm 4 max(first) must adopt (900, Joint).
   let re = rep
     .step(Input::Msg(Envelope {
       from: e,
@@ -411,7 +466,11 @@ fn ar31_02_gap_proposer_retains_valid_v1_after_joint_and_delayed_suppress_follow
           step: FIRST_STEP,
           first: Some(Proposal {
             priority: 10,
-            key: ValueKey { origin: e, seq: 21 },
+            key: ValueKey {
+              origin: e,
+              incarnation: 0,
+              seq: 21,
+            },
             payload: ConfigCmd::encode_noop(),
           }),
           prev_agg: None,
@@ -428,20 +487,20 @@ fn ar31_02_gap_proposer_retains_valid_v1_after_joint_and_delayed_suppress_follow
         step: 5,
         proposal,
         ..
-      } if proposal.key == v1_key && proposal.payload == b"valid-v1"
+      } if proposal.key == joint_key && proposal.payload == joint_payload
     )),
-    "delayed SuppressFollower must retain valid-v1 instead of falling back to NOOP, got {step5_envs:?}"
+    "Algorithm 4 max(first) must adopt (900, Joint), got {step5_envs:?}"
   );
   let _ = ack_all(&mut rep, re, &mut disk);
 
-  // Complete steps 5 -> 6 and assert Slot(0) commits valid-v1.
-  let v1_working = Proposal {
+  // Complete steps 5 -> 6 and assert Slot(0) decides Joint cleanly.
+  let joint_working = Proposal {
     priority: 0,
-    key: v1_key,
-    payload: b"valid-v1".to_vec(),
+    key: joint_key,
+    payload: joint_payload.clone(),
   };
   let mut final_acts = Vec::new();
-  for (s, prev_agg) in [(5_u32, None), (6_u32, Some(v1_working.clone()))] {
+  for (s, prev_agg) in [(5_u32, None), (6_u32, Some(joint_working.clone()))] {
     for from in [c, d, e] {
       let acts = rep
         .step(Input::Msg(Envelope {
@@ -453,7 +512,7 @@ fn ar31_02_gap_proposer_retains_valid_v1_after_joint_and_delayed_suppress_follow
             cfg_epoch: 0,
             summary: Summary {
               step: s,
-              first: Some(v1_working.clone()),
+              first: Some(joint_working.clone()),
               prev_agg: prev_agg.clone(),
             },
           },
@@ -463,14 +522,9 @@ fn ar31_02_gap_proposer_retains_valid_v1_after_joint_and_delayed_suppress_follow
     }
   }
   assert!(
-    final_acts.iter().any(|act| matches!(
-      act,
-      Action::Commit {
-        slot: Slot(0),
-        key,
-        payload,
-      } if *key == v1_key && payload == b"valid-v1"
-    )),
-    "Slot(0) must commit valid-v1 rather than Skip, got {final_acts:?}"
+    final_acts
+      .iter()
+      .any(|act| matches!(act, Action::ConfigChanged { .. })),
+    "Slot(0) must commit Joint rather than discarding it, got {final_acts:?}"
   );
 }

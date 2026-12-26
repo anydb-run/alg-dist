@@ -216,6 +216,7 @@ fn rv31_01_joint_config_and_normalize_voter_li_invariants() -> Void {
     priority: LEADER_PRIORITY,
     key: ValueKey {
       origin: NodeId(1),
+      incarnation: 1,
       seq: 1,
     },
     payload: quepaxa_io::ConfigCmd::Joint {
@@ -242,6 +243,34 @@ fn rv31_01_joint_config_and_normalize_voter_li_invariants() -> Void {
   for act in reply_acts {
     if let Action::Persist { id, .. } = act {
       let _ = rep_joint.step(Input::Persisted(id))?;
+    }
+  }
+  assert!(rep_joint.latest_cfg().is_joint());
+  assert_eq!(
+    rep_joint.latest_cfg().effective_slot,
+    Slot(quepaxa_io::CFG_LAG)
+  );
+  for s in 1..quepaxa_io::CFG_LAG {
+    let pad = rep_joint.step(Input::Msg(Envelope {
+      from: NodeId(2),
+      to: NodeId(1),
+      msg: Msg::Decided {
+        slot: Slot(s),
+        proposal: Proposal {
+          priority: 0,
+          key: ValueKey {
+            origin: NodeId(2),
+            incarnation: 0,
+            seq: s + 10,
+          },
+          payload: quepaxa_io::ConfigCmd::encode_noop(),
+        },
+      },
+    }))?;
+    for act in pad {
+      if let Action::Persist { id, .. } = act {
+        let _ = rep_joint.step(Input::Persisted(id))?;
+      }
     }
   }
   assert!(rep_joint.committed_cfg().is_joint());

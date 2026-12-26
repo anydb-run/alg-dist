@@ -132,6 +132,7 @@ fn bench_step_record_req(
           priority: LEADER_PRIORITY,
           key: ValueKey {
             origin: NodeId(1),
+            incarnation: 0,
             seq: slot_idx + 1,
           },
           payload: payload.clone(),
@@ -187,7 +188,7 @@ fn bench_cluster_commit(
           Action::Commit { .. } => commit_count += 1,
           Action::Skip { .. }
           | Action::SnapshotInstalled(_)
-          | Action::ConfigChanged(_)
+          | Action::ConfigChanged { .. }
           | Action::Dropped { .. }
           | Action::NeedSnapshot { .. } => {}
         }
@@ -216,7 +217,7 @@ fn bench_cluster_commit(
             Action::Commit { .. } => commit_count += 1,
             Action::Skip { .. }
             | Action::SnapshotInstalled(_)
-            | Action::ConfigChanged(_)
+            | Action::ConfigChanged { .. }
             | Action::Dropped { .. }
             | Action::NeedSnapshot { .. } => {}
           }

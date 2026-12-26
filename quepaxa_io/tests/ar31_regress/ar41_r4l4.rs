@@ -41,6 +41,8 @@ fn ar41_01_active_noop_at_effective_slot_survives_repeated_high_slot_msgs() {
     .unwrap();
   let _ = ack_all(&mut rep, begin_acts, &mut disk);
 
+  // Commit Joint at Slot(0) and advance through CFG_LAG - 1 padding NOOPs so Finalize runs at Slot(CFG_LAG).
+  let eff = quepaxa_io::CFG_LAG;
   let j_dec = rep
     .step(Input::Msg(Envelope {
       from: b,
@@ -56,10 +58,36 @@ fn ar41_01_active_noop_at_effective_slot_survives_repeated_high_slot_msgs() {
     }))
     .unwrap();
   let _ = ack_all(&mut rep, j_dec, &mut disk);
+  for s in 1..eff {
+    let pad = rep
+      .step(Input::Msg(Envelope {
+        from: b,
+        to: a,
+        msg: Msg::Decided {
+          slot: Slot(s),
+          proposal: Proposal {
+            priority: 0,
+            key: ValueKey {
+              origin: a,
+              incarnation: 0,
+              seq: 100 + s,
+            },
+            payload: ConfigCmd::encode_noop(),
+          },
+        },
+      }))
+      .unwrap();
+    let _ = ack_all(&mut rep, pad, &mut disk);
+  }
+  assert!(rep.committed_cfg().is_joint());
 
   let v2 = Proposal {
     priority: 50,
-    key: ValueKey { origin: b, seq: 81 },
+    key: ValueKey {
+      origin: b,
+      incarnation: 0,
+      seq: 81,
+    },
     payload: b"v2".to_vec(),
   };
   let d2 = rep
@@ -67,46 +95,52 @@ fn ar41_01_active_noop_at_effective_slot_survives_repeated_high_slot_msgs() {
       from: b,
       to: a,
       msg: Msg::Decided {
-        slot: Slot(2),
+        slot: Slot(eff + 1),
         proposal: v2.clone(),
       },
     }))
     .unwrap();
   let d2_follow = ack_all(&mut rep, d2, &mut disk);
-  let noop_prop = all_envelopes(&d2_follow)
-    .into_iter()
-    .find_map(|e| match e.msg {
-      Msg::RecordReq {
-        slot: Slot(1),
-        step: FIRST_STEP,
-        proposal,
-        ..
-      } if ConfigCmd::is_noop_payload(&proposal.payload) => Some(proposal),
-      _ => None,
-    })
-    .expect("backoff must launch NOOP at Slot(1)");
+  // Finalize stays active at Slot(eff) (effective_slot = eff + CFG_LAG); drive gap ticks if needed,
+  // or assert repeated higher-slot Decided messages do not allocate extra Seq for Slot(eff).
+  assert!(
+    !all_envelopes(&d2_follow)
+      .into_iter()
+      .any(|e| matches!(e.msg, Msg::RecordReq { slot, .. } if slot == Slot(eff)))
+  );
 
-  let r4 = rep
-    .step(Input::Msg(Envelope {
-      from: b,
-      to: a,
-      msg: Msg::RecordReply {
-        slot: Slot(1),
-        req_step: FIRST_STEP,
-        cfg_epoch: 1,
-        summary: Summary {
-          step: FIRST_STEP,
-          first: Some(noop_prop.clone()),
-          prev_agg: None,
+  let fin_prop = Proposal {
+    priority: LEADER_PRIORITY,
+    key: ValueKey {
+      origin: a,
+      incarnation: 0,
+      seq: 2,
+    },
+    payload: ConfigCmd::Finalize {
+      cfg_epoch: 2,
+      new_li: vec![a, b, d],
+    }
+    .encode(),
+  };
+  for from in [b, d] {
+    let r4 = rep
+      .step(Input::Msg(Envelope {
+        from,
+        to: a,
+        msg: Msg::RecordReply {
+          slot: Slot(eff),
+          req_step: FIRST_STEP,
+          cfg_epoch: 1,
+          summary: Summary {
+            step: FIRST_STEP,
+            first: Some(fin_prop.clone()),
+            prev_agg: None,
+          },
         },
-      },
-    }))
-    .unwrap();
-  let r4_follow = ack_all(&mut rep, r4, &mut disk);
-  assert!(all_envelopes(&r4_follow).into_iter().any(|e| matches!(
-    e.msg,
-    Msg::RecordReq { slot: Slot(1), step: 5, proposal, .. } if proposal.key == noop_prop.key
-  )));
+      }))
+      .unwrap();
+    let _ = ack_all(&mut rep, r4, &mut disk);
+  }
 
   let seq_before = disk
     .iter()
@@ -114,20 +148,24 @@ fn ar41_01_active_noop_at_effective_slot_survives_repeated_high_slot_msgs() {
     .count();
   let v3 = Proposal {
     priority: 50,
-    key: ValueKey { origin: b, seq: 82 },
+    key: ValueKey {
+      origin: b,
+      incarnation: 0,
+      seq: 82,
+    },
     payload: b"v3".to_vec(),
   };
   for msg in [
     Msg::Decided {
-      slot: Slot(2),
+      slot: Slot(eff + 1),
       proposal: v2.clone(),
     },
     Msg::Decided {
-      slot: Slot(3),
+      slot: Slot(eff + 2),
       proposal: v3.clone(),
     },
     Msg::CatchUpReply {
-      entry_li: vec![(Slot(2), v2), (Slot(3), v3)],
+      entry_li: vec![(Slot(eff + 1), v2), (Slot(eff + 2), v3)],
       snap_slot: None,
     },
   ] {
@@ -142,7 +180,7 @@ fn ar41_01_active_noop_at_effective_slot_survives_repeated_high_slot_msgs() {
     assert!(
       !all_envelopes(&follow)
         .into_iter()
-        .any(|e| matches!(e.msg, Msg::RecordReq { slot: Slot(1), .. }))
+        .any(|e| matches!(e.msg, Msg::RecordReq { slot, .. } if slot == Slot(eff)))
     );
     assert_eq!(
       disk
@@ -154,36 +192,27 @@ fn ar41_01_active_noop_at_effective_slot_survives_repeated_high_slot_msgs() {
   }
 
   for req_step in [5_u32, 6_u32] {
-    let acts = rep
-      .step(Input::Msg(Envelope {
-        from: b,
-        to: a,
-        msg: Msg::RecordReply {
-          slot: Slot(1),
-          req_step,
-          cfg_epoch: 1,
-          summary: Summary {
-            step: req_step,
-            first: Some(noop_prop.clone()),
-            prev_agg: Some(noop_prop.clone()),
+    for from in [b, d] {
+      let acts = rep
+        .step(Input::Msg(Envelope {
+          from,
+          to: a,
+          msg: Msg::RecordReply {
+            slot: Slot(eff),
+            req_step,
+            cfg_epoch: 1,
+            summary: Summary {
+              step: req_step,
+              first: Some(fin_prop.clone()),
+              prev_agg: (req_step == 6).then(|| fin_prop.clone()),
+            },
           },
-        },
-      }))
-      .unwrap();
-    let follow = ack_all(&mut rep, acts, &mut disk);
-    if req_step == 6 {
-      assert!(
-        follow
-          .iter()
-          .any(|act| matches!(act, Action::Skip { slot: Slot(1) }))
-      );
-      assert!(all_envelopes(&follow).into_iter().any(|e| matches!(
-        e.msg,
-        Msg::RecordReq { slot: Slot(4), proposal, .. }
-          if ConfigCmd::is_config_payload(&proposal.payload)
-      )));
+        }))
+        .unwrap();
+      let _ = ack_all(&mut rep, acts, &mut disk);
     }
   }
+  assert_eq!(rep.latest_cfg().cfg_epoch, 2);
 }
 
 #[test]
@@ -222,7 +251,11 @@ fn ar41_02_fence_clears_reconfig_and_emits_zero_persist_or_send_in_same_step() {
         slot: Slot(0),
         proposal: Proposal {
           priority: LEADER_PRIORITY,
-          key: ValueKey { origin: c, seq: 99 },
+          key: ValueKey {
+            origin: c,
+            incarnation: 0,
+            seq: 99,
+          },
           payload: b"conflicting-v0".to_vec(),
         },
       },
@@ -246,7 +279,7 @@ fn ar41_02_fence_clears_reconfig_and_emits_zero_persist_or_send_in_same_step() {
 }
 
 #[test]
-fn r4l4_01_path_a_gap_proposer_blocks_repeated_config_replies_and_recovers() {
+fn plan_a_gap_proposer_adopts_joint_and_converges_cleanly() {
   let (a, b, c, d, e, f, g, h) = (
     NodeId(1),
     NodeId(2),
@@ -270,7 +303,11 @@ fn r4l4_01_path_a_gap_proposer_blocks_repeated_config_replies_and_recovers() {
         slot: Slot(0),
         proposal: Proposal {
           priority: LEADER_PRIORITY,
-          key: ValueKey { origin: d, seq: 1 },
+          key: ValueKey {
+            origin: d,
+            incarnation: 0,
+            seq: 1,
+          },
           payload: b"s0".to_vec(),
         },
       },
@@ -285,7 +322,11 @@ fn r4l4_01_path_a_gap_proposer_blocks_repeated_config_replies_and_recovers() {
         slot: Slot(3),
         proposal: Proposal {
           priority: LEADER_PRIORITY,
-          key: ValueKey { origin: d, seq: 2 },
+          key: ValueKey {
+            origin: d,
+            incarnation: 0,
+            seq: 2,
+          },
           payload: b"v3-decided".to_vec(),
         },
       },
@@ -295,7 +336,11 @@ fn r4l4_01_path_a_gap_proposer_blocks_repeated_config_replies_and_recovers() {
 
   let joint_h = Proposal {
     priority: LEADER_PRIORITY,
-    key: ValueKey { origin: a, seq: 10 },
+    key: ValueKey {
+      origin: a,
+      incarnation: 0,
+      seq: 10,
+    },
     payload: ConfigCmd::Joint {
       cfg_epoch: 1,
       old_li: vec![a, b, c, d, e],
@@ -303,7 +348,7 @@ fn r4l4_01_path_a_gap_proposer_blocks_repeated_config_replies_and_recovers() {
     }
     .encode(),
   };
-  // A's RecordReq(1, Joint(H)) starts NOOP gap proposer on C while Slot(3) is decided.
+  // Plan A: A's RecordReq(1, Joint(H)) is accepted under epoch 0 without HigherSlotReject or gap NOOP override.
   let req1 = rep_c
     .step(Input::Msg(Envelope {
       from: a,
@@ -316,91 +361,88 @@ fn r4l4_01_path_a_gap_proposer_blocks_repeated_config_replies_and_recovers() {
       },
     }))
     .unwrap();
-  let req1_follow = ack_all(&mut rep_c, req1, &mut disk);
-  let noop_prop = all_envelopes(&req1_follow)
-    .into_iter()
-    .find_map(|env| match env.msg {
+  let req1_envs = all_envelopes(&req1);
+  assert!(req1_envs.iter().any(|env| matches!(
+    &env.msg,
+    Msg::RecordReply {
+      slot: Slot(1),
+      cfg_epoch: 0,
+      summary,
+      ..
+    } if summary.first.as_ref().is_some_and(|p| p.key == joint_h.key)
+  )));
+  let _ = ack_all(&mut rep_c, req1, &mut disk);
+
+  // If C later launches a gap proposer at Slot(1) and receives first=Joint(H) from A and B,
+  // Algorithm 4 max(first) adopts Joint(H) cleanly (effective_slot = 1 + CFG_LAG) instead of dropping it.
+  for _ in 0..5 {
+    let ticks = rep_c.step(Input::Tick).unwrap();
+    let _ = ack_all(&mut rep_c, ticks, &mut disk);
+  }
+  let mut step5_envs = Vec::new();
+  for from in [a, b] {
+    let acts = rep_c
+      .step(Input::Msg(Envelope {
+        from,
+        to: c,
+        msg: Msg::RecordReply {
+          slot: Slot(1),
+          req_step: FIRST_STEP,
+          cfg_epoch: 0,
+          summary: Summary {
+            step: FIRST_STEP,
+            first: Some(joint_h.clone()),
+            prev_agg: None,
+          },
+        },
+      }))
+      .unwrap();
+    step5_envs.extend(all_envelopes(&acts));
+    let follow = ack_all(&mut rep_c, acts, &mut disk);
+    step5_envs.extend(all_envelopes(&follow));
+  }
+  let d_acts = rep_c
+    .step(Input::Msg(Envelope {
+      from: d,
+      to: c,
+      msg: Msg::RecordReply {
+        slot: Slot(1),
+        req_step: FIRST_STEP,
+        cfg_epoch: 0,
+        summary: Summary {
+          step: FIRST_STEP,
+          first: Some(Proposal {
+            priority: 0,
+            key: ValueKey {
+              origin: d,
+              incarnation: 0,
+              seq: 3,
+            },
+            payload: ConfigCmd::encode_noop(),
+          }),
+          prev_agg: None,
+        },
+      },
+    }))
+    .unwrap();
+  step5_envs.extend(all_envelopes(&d_acts));
+  assert!(
+    step5_envs.iter().any(|env| matches!(
+      &env.msg,
       Msg::RecordReq {
         slot: Slot(1),
-        step: FIRST_STEP,
+        step: 5,
         proposal,
         ..
-      } if ConfigCmd::is_noop_payload(&proposal.payload) => Some(proposal),
-      _ => None,
-    })
-    .expect("C must start NOOP gap proposer at Slot(1)");
-
-  // Deliver repeated first = Joint(H) replies twice from A and B; C must NEVER adopt Joint(H)
-  // even across retries after higher_hint_mask removal, and must emit CatchUpReply each time.
-  for _attempt in 0..3 {
-    for from in [a, b] {
-      let acts = rep_c
-        .step(Input::Msg(Envelope {
-          from,
-          to: c,
-          msg: Msg::RecordReply {
-            slot: Slot(1),
-            req_step: FIRST_STEP,
-            cfg_epoch: 0,
-            summary: Summary {
-              step: FIRST_STEP,
-              first: Some(joint_h.clone()),
-              prev_agg: None,
-            },
-          },
-        }))
-        .unwrap();
-      let envs = all_envelopes(&acts);
-      assert!(envs.iter().any(|env| matches!(
-        &env.msg,
-        Msg::CatchUpReply { entry_li, .. } if entry_li.iter().any(|(s, _)| *s == Slot(3))
-      )));
-      assert!(!envs.iter().any(|env| matches!(
-        &env.msg,
-        Msg::RecordReq { slot: Slot(1), step: 5, proposal, .. }
-          if ConfigCmd::is_config_payload(&proposal.payload)
-      )));
-      let follow = ack_all(&mut rep_c, acts, &mut disk);
-      assert!(
-        !follow
-          .iter()
-          .any(|act| matches!(act, Action::ConfigChanged(_)))
-      );
-    }
-  }
-
-  // Once quorum NOOP replies arrive (d, e), C advances NOOP and commits Skip at Slot(1) without split-brain.
-  for req_step in [4_u32, 5_u32, 6_u32] {
-    for from in [d, e] {
-      let acts = rep_c
-        .step(Input::Msg(Envelope {
-          from,
-          to: c,
-          msg: Msg::RecordReply {
-            slot: Slot(1),
-            req_step,
-            cfg_epoch: 0,
-            summary: Summary {
-              step: req_step,
-              first: Some(noop_prop.clone()),
-              prev_agg: (req_step >= 5).then(|| noop_prop.clone()),
-            },
-          },
-        }))
-        .unwrap();
-      let follow = ack_all(&mut rep_c, acts, &mut disk);
-      assert!(
-        !follow
-          .iter()
-          .any(|act| matches!(act, Action::ConfigChanged(_)))
-      );
-    }
-  }
-  assert!(!rep_c.committed_cfg().is_joint());
+      } if proposal.key == joint_h.key && proposal.payload == joint_h.payload
+    )),
+    "Algorithm 4 max(first) must adopt Joint(H) at step 5, got {step5_envs:?}"
+  );
+  let _ = ack_all(&mut rep_c, d_acts, &mut disk);
 }
 
 #[test]
-fn r4l4_01_path_b_normal_proposer_blocks_high_slot_config_reply_without_gap() {
+fn plan_a_normal_proposer_adopts_joint_reply_under_cfg_lag() {
   let (a, b, c, d, e, f, g, h) = (
     NodeId(1),
     NodeId(2),
@@ -421,7 +463,11 @@ fn r4l4_01_path_b_normal_proposer_blocks_high_slot_config_reply_without_gap() {
         slot: Slot(0),
         proposal: Proposal {
           priority: LEADER_PRIORITY,
-          key: ValueKey { origin: d, seq: 1 },
+          key: ValueKey {
+            origin: d,
+            incarnation: 0,
+            seq: 1,
+          },
           payload: b"s0".to_vec(),
         },
       },
@@ -429,7 +475,7 @@ fn r4l4_01_path_b_normal_proposer_blocks_high_slot_config_reply_without_gap() {
     .unwrap();
   let _ = ack_all(&mut rep_c, s0, &mut disk);
 
-  // C holds a normal user proposal (is_gap == false) at Slot(1) while Slot(3) is uncommitted in register[3].
+  // C holds a normal user proposal at Slot(1) while Slot(3) is uncommitted in register[3].
   let (user_key, p1) = rep_c.propose(b"c-user-v1".to_vec()).unwrap();
   let _ = ack_all(&mut rep_c, p1, &mut disk);
   let r3 = rep_c
@@ -442,7 +488,11 @@ fn r4l4_01_path_b_normal_proposer_blocks_high_slot_config_reply_without_gap() {
         cfg_epoch: 0,
         proposal: Proposal {
           priority: 50,
-          key: ValueKey { origin: d, seq: 2 },
+          key: ValueKey {
+            origin: d,
+            incarnation: 0,
+            seq: 2,
+          },
           payload: b"v3-uncommitted".to_vec(),
         },
       },
@@ -452,7 +502,11 @@ fn r4l4_01_path_b_normal_proposer_blocks_high_slot_config_reply_without_gap() {
 
   let joint_h = Proposal {
     priority: LEADER_PRIORITY,
-    key: ValueKey { origin: a, seq: 10 },
+    key: ValueKey {
+      origin: a,
+      incarnation: 0,
+      seq: 10,
+    },
     payload: ConfigCmd::Joint {
       cfg_epoch: 1,
       old_li: vec![a, b, c, d, e],
@@ -461,50 +515,14 @@ fn r4l4_01_path_b_normal_proposer_blocks_high_slot_config_reply_without_gap() {
     .encode(),
   };
 
-  // Even on the very first reply from A and B, normal proposer on C must intercept Joint(H)
-  // and emit HigherSlotReject(1, 3) instead of advancing Joint(H) to step 5.
-  for _retry in 0..2 {
-    for from in [a, b] {
-      let acts = rep_c
-        .step(Input::Msg(Envelope {
-          from,
-          to: c,
-          msg: Msg::RecordReply {
-            slot: Slot(1),
-            req_step: FIRST_STEP,
-            cfg_epoch: 0,
-            summary: Summary {
-              step: FIRST_STEP,
-              first: Some(joint_h.clone()),
-              prev_agg: None,
-            },
-          },
-        }))
-        .unwrap();
-      let envs = all_envelopes(&acts);
-      assert!(envs.iter().any(|env| matches!(
-        env.msg,
-        Msg::HigherSlotReject {
-          rejected_slot: Slot(1),
-          higher_slot: Slot(3),
-          cfg_epoch: 0,
-        }
-      )));
-      assert!(!envs.iter().any(|env| matches!(
-        &env.msg,
-        Msg::RecordReq { slot: Slot(1), step: 5, proposal, .. }
-          if ConfigCmd::is_config_payload(&proposal.payload)
-      )));
-      let _ = ack_all(&mut rep_c, acts, &mut disk);
-    }
-  }
-
+  // Under Plan A, higher-priority Joint(H) at FIRST_STEP is adopted directly (effective_slot = 1 + CFG_LAG).
   let user_prop = Proposal {
     priority: 0,
     key: user_key,
     payload: b"c-user-v1".to_vec(),
   };
-  for from in [d, e] {
+  let mut step5_envs = Vec::new();
+  for (from, first) in [(a, joint_h.clone()), (b, joint_h.clone()), (d, user_prop)] {
     let acts = rep_c
       .step(Input::Msg(Envelope {
         from,
@@ -515,16 +533,20 @@ fn r4l4_01_path_b_normal_proposer_blocks_high_slot_config_reply_without_gap() {
           cfg_epoch: 0,
           summary: Summary {
             step: FIRST_STEP,
-            first: Some(user_prop.clone()),
+            first: Some(first),
             prev_agg: None,
           },
         },
       }))
       .unwrap();
-    let follow = ack_all(&mut rep_c, acts, &mut disk);
-    let _ = follow;
+    step5_envs.extend(all_envelopes(&acts));
+    let _ = ack_all(&mut rep_c, acts, &mut disk);
   }
-  assert!(!rep_c.committed_cfg().is_joint());
+  assert!(step5_envs.iter().any(|env| matches!(
+    &env.msg,
+    Msg::RecordReq { slot: Slot(1), step: 5, proposal, .. }
+      if proposal.key == joint_h.key && proposal.payload == joint_h.payload
+  )));
 }
 
 #[test]
@@ -592,7 +614,7 @@ fn r4l4_02_on_propose_enforces_max_pipeline_gap_window() {
 }
 
 #[test]
-fn r4l4_03_higher_step_config_req_rejected_when_higher_slot_exists() {
+fn plan_a_higher_step_config_req_accepted_when_higher_slot_exists() {
   let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
   let mut rep = Replica::new(cfg_for(b, &[a, b, c])).unwrap();
   let mut disk = Vec::new();
@@ -604,7 +626,11 @@ fn r4l4_03_higher_step_config_req_rejected_when_higher_slot_exists() {
         slot: Slot(1),
         proposal: Proposal {
           priority: LEADER_PRIORITY,
-          key: ValueKey { origin: a, seq: 1 },
+          key: ValueKey {
+            origin: a,
+            incarnation: 0,
+            seq: 1,
+          },
           payload: b"slot1-above".to_vec(),
         },
       },
@@ -614,7 +640,11 @@ fn r4l4_03_higher_step_config_req_rejected_when_higher_slot_exists() {
 
   let joint_s5 = Proposal {
     priority: LEADER_PRIORITY,
-    key: ValueKey { origin: a, seq: 2 },
+    key: ValueKey {
+      origin: a,
+      incarnation: 0,
+      seq: 2,
+    },
     payload: ConfigCmd::Joint {
       cfg_epoch: 1,
       old_li: vec![a, b, c],
@@ -634,33 +664,18 @@ fn r4l4_03_higher_step_config_req_rejected_when_higher_slot_exists() {
       },
     }))
     .unwrap();
-  let direct_envs = all_envelopes(&req_acts);
-  assert!(direct_envs.iter().any(|env| matches!(
-    &env.msg,
-    Msg::CatchUpReply { entry_li, .. } if entry_li.iter().any(|(s, _)| *s == Slot(1))
-  )));
   let follow = ack_all(&mut rep, req_acts, &mut disk);
-  let follow_envs = all_envelopes(&follow);
-  assert!(follow_envs.iter().any(|env| matches!(
-    &env.msg,
-    Msg::RecordReq {
-      slot: Slot(0),
-      step: FIRST_STEP,
-      proposal,
-      ..
-    } if ConfigCmd::is_noop_payload(&proposal.payload)
-  )));
+  let all_envs: Vec<_> = all_envelopes(&follow);
   assert!(
-    !direct_envs
-      .iter()
-      .chain(follow_envs.iter())
-      .any(|env| matches!(
-        &env.msg,
-        Msg::RecordReply {
-          slot: Slot(0),
-          req_step: 5,
-          ..
-        }
-      ))
+    all_envs.iter().any(|env| matches!(
+      &env.msg,
+      Msg::RecordReply {
+        slot: Slot(0),
+        req_step: 5,
+        cfg_epoch: 0,
+        ..
+      }
+    )),
+    "Plan A must accept step=5 Joint RecordReq at Slot(0) even when Slot(1) is decided"
   );
 }

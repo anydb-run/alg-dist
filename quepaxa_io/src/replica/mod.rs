@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
 
-pub use self::types::{Action, ConsensusCfg, DropReason, Input, MAX_WITNESS_MEMBER};
+pub use self::types::{Action, CFG_LAG, ConsensusCfg, DropReason, Input, MAX_WITNESS_MEMBER};
 use self::types::{PendingPersist, PendingReconfig, PersistEffect, RegisterEntry, StepBuf};
 use crate::{
   config::{VoterConfig, normalize_voter_li},
@@ -43,6 +43,8 @@ pub struct Replica {
   heartbeat_tick: u64,
   max_payload_byte: usize,
   rng: PriorityRng,
+  incarnation: u64,
+  incarnation_persisted: bool,
   next_seq: u64,
   next_persist_id: u64,
   pending_persist: HashMap<PersistId, PendingPersist>,
@@ -54,12 +56,13 @@ pub struct Replica {
   max_known_slot: Option<u64>,
   snap_through: Option<Slot>,
   pending_snap_through: Option<Slot>,
+  snap_watermarks: BTreeMap<NodeId, (u64, u64)>,
+  origin_watermarks: BTreeMap<NodeId, (u64, u64)>,
   register_map: HashMap<Slot, RegisterEntry>,
   proposer_map: HashMap<Slot, SlotProposer>,
   decided_map: BTreeMap<Slot, Proposal>,
   gap_first_seen: BTreeMap<Slot, u64>,
   pending_gap_slots: BTreeSet<Slot>,
-  aborted_cfg_slots: HashSet<Slot>,
   fast_path_count: u64,
   fenced: bool,
 }
@@ -118,6 +121,8 @@ impl Replica {
       heartbeat_tick: cfg.heartbeat_tick,
       max_payload_byte: cfg.max_payload_byte,
       rng: PriorityRng::new(cfg.self_id),
+      incarnation: 1,
+      incarnation_persisted: false,
       next_seq: 1,
       next_persist_id: 1,
       pending_persist: HashMap::new(),
@@ -129,12 +134,13 @@ impl Replica {
       max_known_slot: None,
       snap_through: None,
       pending_snap_through: None,
+      snap_watermarks: BTreeMap::new(),
+      origin_watermarks: BTreeMap::new(),
       register_map: HashMap::new(),
       proposer_map: HashMap::new(),
       decided_map: BTreeMap::new(),
       gap_first_seen: BTreeMap::new(),
       pending_gap_slots: BTreeSet::new(),
-      aborted_cfg_slots: HashSet::new(),
       fast_path_count: 0,
       fenced: false,
     })
@@ -146,13 +152,38 @@ impl Replica {
     self.self_id
   }
 
+  /// Returns this replica's monotonically increasing instance incarnation.
+  #[inline]
+  pub const fn incarnation(&self) -> u64 {
+    self.incarnation
+  }
+
+  /// Raises this replica's local incarnation to at least `min_incarnation` (e.g. after clean-disk rejoin).
+  ///
+  /// When raised above the current value, resets local `next_seq = 1` and forces durable
+  /// persistence of the new incarnation before any new proposal leaves the replica.
+  pub fn raise_incarnation(&mut self, min_incarnation: u64) -> ConsensusResult<()> {
+    if self.fenced {
+      return Err(ConsensusErr::Fenced);
+    }
+    if min_incarnation == 0 {
+      return Err(ConsensusErr::InvalidConfig);
+    }
+    if min_incarnation > self.incarnation {
+      self.incarnation = min_incarnation;
+      self.incarnation_persisted = false;
+      self.next_seq = 1;
+    }
+    Ok(())
+  }
+
   /// Returns the genesis witness voter list configured at replica creation.
   #[inline]
   pub fn initial_voter_li(&self) -> &[NodeId] {
     &self.initial_voter_li
   }
 
-  /// Returns the sorted current committed voter list.
+  /// Returns the sorted current active voter list.
   #[inline]
   pub fn member_li(&self) -> &[NodeId] {
     &self.member_li
@@ -164,7 +195,7 @@ impl Replica {
     self.tick_now
   }
 
-  /// Returns the majority (or joint intersecting) quorum size of the committed configuration.
+  /// Returns the majority (or joint intersecting) quorum size of the active configuration.
   #[inline]
   pub fn quorum(&self) -> usize {
     self.committed_cfg.quorum()
@@ -232,7 +263,6 @@ impl Replica {
     self.pending_persist.clear();
     self.unpersisted_slots.clear();
     self.pending_gap_slots.clear();
-    self.aborted_cfg_slots.clear();
     self.proposer_map.clear();
     let mut dropped: Vec<(ValueKey, Option<Slot>)> = self.live_proposals.drain().collect();
     dropped.sort_unstable_by_key(|(key, _)| *key);
@@ -243,6 +273,17 @@ impl Replica {
         slot,
         reason: DropReason::Fenced,
       })
+      .collect()
+  }
+
+  fn snapshot_watermarks_through(&self, through: Slot) -> Vec<(NodeId, u64, u64)> {
+    let mut merged = self.snap_watermarks.clone();
+    for (_, prop) in self.decided_map.range(..=through) {
+      merge_origin_watermark(&mut merged, prop.key);
+    }
+    merged
+      .into_iter()
+      .map(|(origin, (inc, seq))| (origin, inc, seq))
       .collect()
   }
 
@@ -277,14 +318,29 @@ impl Replica {
         local_slot: pending_snap,
       });
     }
-    let next_cfg = self.config_at(Slot(slot.0.saturating_add(1))).clone();
-    let snap = Snapshot::new_with_cfg(slot, state_byte, next_cfg);
+    let next_slot = Slot(slot.0.saturating_add(1));
+    let next_cfg = self.config_at(next_slot).clone();
+    let max_eff = Slot(slot.0.saturating_add(CFG_LAG));
+    let pending_cfg = self
+      .cfg_history
+      .iter()
+      .rfind(|cfg| {
+        cfg.cfg_epoch > next_cfg.cfg_epoch
+          && cfg.effective_slot > next_slot
+          && cfg.effective_slot <= max_eff
+      })
+      .cloned();
+    let watermarks = self.snapshot_watermarks_through(slot);
+    let snap = Snapshot::new_with_cfg(slot, state_byte, next_cfg)
+      .with_pending_cfg(pending_cfg)
+      .with_origin_watermarks(watermarks);
     self.pending_snap_through = Some(slot);
     let records = self.export_checkpoint_with_cfg(
       Some(snap.clone()),
       Some(slot),
       self.durable_next_commit_slot,
       self.committed_cfg.clone(),
+      self.incarnation,
     );
     let id = self.track_persist(&records, vec![PersistEffect::Compact { through: slot }]);
     let action = Action::Persist {
@@ -361,17 +417,25 @@ impl Replica {
     id
   }
 
-  fn track_persist(&mut self, records: &[PersistRecord], effects: Vec<PersistEffect>) -> PersistId {
+  fn track_persist(
+    &mut self,
+    records: &[PersistRecord],
+    mut effects: Vec<PersistEffect>,
+  ) -> PersistId {
     let id = self.alloc_persist_id();
     let mut slots = Vec::new();
     for rec in records {
-      let slot = match rec {
-        PersistRecord::Register { slot, .. } | PersistRecord::Decided { slot, .. } => *slot,
-        _ => continue,
-      };
-      if !slots.contains(&slot) {
-        slots.push(slot);
-        *self.unpersisted_slots.entry(slot).or_insert(0) += 1;
+      match rec {
+        PersistRecord::Register { slot, .. } | PersistRecord::Decided { slot, .. } => {
+          if !slots.contains(slot) {
+            slots.push(*slot);
+            *self.unpersisted_slots.entry(*slot).or_insert(0) += 1;
+          }
+        }
+        PersistRecord::Incarnation(inc) => {
+          effects.push(PersistEffect::Incarnation(*inc));
+        }
+        _ => {}
       }
     }
     if !slots.is_empty() || !effects.is_empty() {
@@ -446,6 +510,31 @@ impl Replica {
     Slot(next)
   }
 
+  #[inline]
+  pub(super) fn note_origin_key(&mut self, key: ValueKey) {
+    merge_origin_watermark(&mut self.origin_watermarks, key);
+  }
+
+  #[inline]
+  pub(super) fn is_stale_incarnation_key(&self, key: ValueKey) -> bool {
+    let Some(&(snap_inc, snap_seq)) = self.snap_watermarks.get(&key.origin) else {
+      return false;
+    };
+    key.incarnation < snap_inc || (key.incarnation == snap_inc && key.seq <= snap_seq)
+  }
+
+  pub(super) fn merge_snap_watermarks(&mut self, entries: &[(NodeId, u64, u64)]) {
+    for &(origin, incarnation, seq) in entries {
+      let key = ValueKey {
+        origin,
+        incarnation,
+        seq,
+      };
+      merge_origin_watermark(&mut self.snap_watermarks, key);
+      merge_origin_watermark(&mut self.origin_watermarks, key);
+    }
+  }
+
   fn prune_through(&mut self, through: Slot, emit_dropped: bool, out: &mut Vec<Action>) {
     if let Some(next_slot) = through.0.checked_add(1) {
       self.decided_map = self.decided_map.split_off(&Slot(next_slot));
@@ -455,7 +544,6 @@ impl Replica {
     self.register_map.retain(|&s, _| s > through);
     self.gap_first_seen.retain(|&s, _| s > through);
     self.pending_gap_slots.retain(|&s| s > through);
-    self.aborted_cfg_slots.retain(|&s| s > through);
     self.prune_cfg_history_through(through);
     let mut dropped_keys = Vec::new();
     self.proposer_map.retain(|&s, p| {
@@ -491,5 +579,14 @@ impl Replica {
         }
       }
     }
+  }
+}
+
+pub(super) fn merge_origin_watermark(map: &mut BTreeMap<NodeId, (u64, u64)>, key: ValueKey) {
+  let entry = map.entry(key.origin).or_insert((0, 0));
+  if key.incarnation > entry.0 {
+    *entry = (key.incarnation, key.seq);
+  } else if key.incarnation == entry.0 && key.seq > entry.1 {
+    entry.1 = key.seq;
   }
 }

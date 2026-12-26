@@ -143,7 +143,11 @@ fn rv11_01_recover_replays_valid_config_over_large_data_and_rejects_invalid_conf
       slot: Slot(0),
       proposal: Proposal {
         priority: 0,
-        key: ValueKey { origin: a, seq: 0 },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 0,
+        },
         payload: vec![0xAB; 16 * 1024],
       },
     },
@@ -151,7 +155,11 @@ fn rv11_01_recover_replays_valid_config_over_large_data_and_rejects_invalid_conf
       slot: Slot(1),
       proposal: Proposal {
         priority: 0,
-        key: ValueKey { origin: a, seq: 1 },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 1,
+        },
         payload: vec![0xCD; 16 * 1024],
       },
     },
@@ -159,7 +167,11 @@ fn rv11_01_recover_replays_valid_config_over_large_data_and_rejects_invalid_conf
       slot: Slot(2),
       proposal: Proposal {
         priority: 0,
-        key: ValueKey { origin: a, seq: 2 },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 2,
+        },
         payload: valid_joint.encode(),
       },
     },
@@ -167,15 +179,23 @@ fn rv11_01_recover_replays_valid_config_over_large_data_and_rejects_invalid_conf
       slot: Slot(3),
       proposal: Proposal {
         priority: 0,
-        key: ValueKey { origin: a, seq: 3 },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 3,
+        },
         payload: future_bogus.encode(),
       },
     },
   ];
   let rep = Replica::recover(cfg.clone(), &base_records, 10)?;
-  assert_eq!(rep.committed_cfg().cfg_epoch, 1);
-  assert_eq!(rep.committed_cfg().effective_slot, Slot(3));
-  assert_eq!(rep.member_li(), &[a, b, c, d]);
+  assert_eq!(rep.latest_cfg().cfg_epoch, 1);
+  assert_eq!(
+    rep.latest_cfg().effective_slot,
+    Slot(2 + quepaxa_io::CFG_LAG)
+  );
+  assert!(rep.latest_cfg().is_joint());
+  assert_eq!(rep.committed_cfg().cfg_epoch, 0);
 
   // A committed invalid config transition (Finalize directly from Single / skipped epoch)
   // below durable_next_commit_slot must fail closed rather than silently staying stale.
@@ -192,7 +212,11 @@ fn rv11_01_recover_replays_valid_config_over_large_data_and_rejects_invalid_conf
       slot: Slot(0),
       proposal: Proposal {
         priority: 0,
-        key: ValueKey { origin: a, seq: 0 },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 0,
+        },
         payload: ConfigCmd::Finalize {
           cfg_epoch: 1,
           new_li: vec![a, b, d],
@@ -229,7 +253,11 @@ fn rv21_04_online_invalid_config_and_invalid_snap_cfg_fail_closed() -> Void {
       slot: Slot(0),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: a, seq: 1 },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 1,
+        },
         payload: bad_cfg_payload,
       },
     },
@@ -241,7 +269,11 @@ fn rv21_04_online_invalid_config_and_invalid_snap_cfg_fail_closed() -> Void {
       slot: Slot(1),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: a, seq: 2 },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 2,
+        },
         payload: b"slot-1-after-bad-cfg".to_vec(),
       },
     },
@@ -272,7 +304,7 @@ fn rv21_04_online_invalid_config_and_invalid_snap_cfg_fail_closed() -> Void {
   assert!(
     !emitted
       .iter()
-      .any(|a| matches!(a, Action::ConfigChanged(_))),
+      .any(|a| matches!(a, Action::ConfigChanged { .. })),
     "invalid ConfigCmd must not emit Action::ConfigChanged"
   );
   assert!(
@@ -309,13 +341,17 @@ fn rv21_04_online_invalid_config_and_invalid_snap_cfg_fail_closed() -> Void {
 }
 
 #[test]
-fn cs1_01_uncommitted_config_prev_agg_blocks_next_slot() -> Void {
+fn cs1_01_uncommitted_config_prev_agg_allows_lagged_next_slot() -> Void {
   let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
   let mut rep = Replica::new(cfg_for(a, &[a, b, c]))?;
 
   let joint_prop = Proposal {
     priority: LEADER_PRIORITY,
-    key: ValueKey { origin: b, seq: 1 },
+    key: ValueKey {
+      origin: b,
+      incarnation: 0,
+      seq: 1,
+    },
     payload: ConfigCmd::Joint {
       cfg_epoch: 1,
       old_li: vec![a, b, c],
@@ -325,7 +361,11 @@ fn cs1_01_uncommitted_config_prev_agg_blocks_next_slot() -> Void {
   };
   let ord_prop = Proposal {
     priority: LEADER_PRIORITY - 1,
-    key: ValueKey { origin: c, seq: 1 },
+    key: ValueKey {
+      origin: c,
+      incarnation: 0,
+      seq: 1,
+    },
     payload: b"ordinary-x".to_vec(),
   };
 
@@ -354,10 +394,7 @@ fn cs1_01_uncommitted_config_prev_agg_blocks_next_slot() -> Void {
     }
   }
 
-  assert_eq!(
-    rep.propose(b"y".to_vec()).unwrap_err(),
-    ConsensusErr::ReconfigInProgress
-  );
+  // Plan A: CFG_LAG > 1 means slot 1 runs under epoch 0 regardless of slot 0, so no blocking occurs.
   let slot1_acts = rep.step(Input::Msg(Envelope {
     from: b,
     to: a,
@@ -367,14 +404,22 @@ fn cs1_01_uncommitted_config_prev_agg_blocks_next_slot() -> Void {
       cfg_epoch: 0,
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: b, seq: 2 },
-        payload: b"slot-1-bypass".to_vec(),
+        key: ValueKey {
+          origin: b,
+          incarnation: 0,
+          seq: 2,
+        },
+        payload: b"slot-1-lagged".to_vec(),
       },
     },
   }))?;
   assert!(
-    slot1_acts.is_empty(),
-    "slot 1 RecordReq must be dropped while slot 0 holds Joint in prev_agg: {slot1_acts:?}"
+    slot1_acts.iter().any(|act| matches!(
+      act,
+      Action::Persist { then, .. }
+        if then.iter().any(|env| matches!(env.msg, Msg::RecordReply { slot: Slot(1), .. }))
+    )),
+    "slot 1 RecordReq must proceed under epoch 0 while slot 0 holds Joint in prev_agg: {slot1_acts:?}"
   );
   OK
 }
@@ -389,7 +434,11 @@ fn cs1_03_non_voter_decided_catchup_payload_cap_and_conflict_fence() -> Void {
 
   let rogue_prop = Proposal {
     priority: LEADER_PRIORITY,
-    key: ValueKey { origin: d, seq: 1 },
+    key: ValueKey {
+      origin: d,
+      incarnation: 0,
+      seq: 1,
+    },
     payload: b"from-non-voter".to_vec(),
   };
 
@@ -433,7 +482,11 @@ fn cs1_03_non_voter_decided_catchup_payload_cap_and_conflict_fence() -> Void {
       slot: Slot(0),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: b, seq: 1 },
+        key: ValueKey {
+          origin: b,
+          incarnation: 0,
+          seq: 1,
+        },
         payload: vec![0x55; 65],
       },
     },
@@ -450,7 +503,11 @@ fn cs1_03_non_voter_decided_catchup_payload_cap_and_conflict_fence() -> Void {
       slot: Slot(0),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: b, seq: 2 },
+        key: ValueKey {
+          origin: b,
+          incarnation: 0,
+          seq: 2,
+        },
         payload: b"ok-slot-0".to_vec(),
       },
     },
@@ -477,7 +534,11 @@ fn cs1_03_non_voter_decided_catchup_payload_cap_and_conflict_fence() -> Void {
       slot: Slot(0),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: c, seq: 3 },
+        key: ValueKey {
+          origin: c,
+          incarnation: 0,
+          seq: 3,
+        },
         payload: b"conflict-slot-0".to_vec(),
       },
     },
@@ -503,7 +564,11 @@ fn cs1_03_non_voter_decided_catchup_payload_cap_and_conflict_fence() -> Void {
       slot: Slot(0),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: b, seq: 1 },
+        key: ValueKey {
+          origin: b,
+          incarnation: 0,
+          seq: 1,
+        },
         payload: b"v1".to_vec(),
       },
     },
@@ -522,7 +587,11 @@ fn cs1_03_non_voter_decided_catchup_payload_cap_and_conflict_fence() -> Void {
         Slot(0),
         Proposal {
           priority: LEADER_PRIORITY,
-          key: ValueKey { origin: c, seq: 2 },
+          key: ValueKey {
+            origin: c,
+            incarnation: 0,
+            seq: 2,
+          },
           payload: b"v2".to_vec(),
         },
       )],
@@ -551,12 +620,16 @@ fn cs1_04_recover_preserves_intermediate_epoch_cfg_history_and_export_self_consi
     cfg_epoch: 2,
     new_li: vec![a, b, d],
   };
+  let joint_slot = 5u64;
+  let joint_eff = joint_slot + quepaxa_io::CFG_LAG;
+  let fin_slot = joint_eff;
+  let fin_eff = fin_slot + quepaxa_io::CFG_LAG;
   let wal = vec![
     PersistRecord::Meta {
       member_li: vec![a, b, c],
       tick_now: 20,
       next_seq: 10,
-      next_commit_slot: 8,
+      next_commit_slot: fin_eff + 2,
       snap_through: None,
       voter_cfg: None,
     },
@@ -564,32 +637,48 @@ fn cs1_04_recover_preserves_intermediate_epoch_cfg_history_and_export_self_consi
       slot: Slot(4),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: a, seq: 4 },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 4,
+        },
         payload: b"data-4".to_vec(),
       },
     },
     PersistRecord::Decided {
-      slot: Slot(5),
+      slot: Slot(joint_slot),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: a, seq: 5 },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 5,
+        },
         payload: joint_cmd.encode(),
       },
     },
     PersistRecord::Decided {
-      slot: Slot(6),
+      slot: Slot(fin_slot),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: a, seq: 6 },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 6,
+        },
         payload: fin_cmd.encode(),
       },
     },
     PersistRecord::Decided {
-      slot: Slot(7),
+      slot: Slot(fin_eff + 1),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: a, seq: 7 },
-        payload: b"data-7".to_vec(),
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 7,
+        },
+        payload: b"data-tail".to_vec(),
       },
     },
   ];
@@ -604,22 +693,26 @@ fn cs1_04_recover_preserves_intermediate_epoch_cfg_history_and_export_self_consi
 
   let mut recovered = Replica::recover(cfg.clone(), &records, 25)?;
   assert_eq!(recovered.config_at(Slot(4)).cfg_epoch, 0);
-  assert_eq!(recovered.config_at(Slot(6)).cfg_epoch, 1);
+  assert_eq!(recovered.config_at(Slot(joint_eff)).cfg_epoch, 1);
   assert!(matches!(
-    recovered.config_at(Slot(6)).phase,
+    recovered.config_at(Slot(joint_eff)).phase,
     VoterPhase::Joint { .. }
   ));
-  assert_eq!(recovered.config_at(Slot(7)).cfg_epoch, 2);
+  assert_eq!(recovered.config_at(Slot(fin_eff)).cfg_epoch, 2);
   assert_eq!(
-    recovered.config_at(Slot(7)).phase,
+    recovered.config_at(Slot(fin_eff)).phase,
     VoterPhase::Single {
       voter_li: vec![a, b, d]
     }
   );
 
-  // Subsequent compaction at slot 5 embeds intermediate epoch 1 for slot 6!
-  let (snap5, _) = recovered.compact_through(Slot(5), b"snap-5".to_vec())?;
-  assert_eq!(snap5.voter_cfg.as_ref().map(|vc| vc.cfg_epoch), Some(1));
+  // Subsequent compaction just before Finalize effective_slot embeds intermediate epoch 1!
+  let (snap_mid, _) = recovered.compact_through(Slot(fin_eff - 2), b"snap-mid".to_vec())?;
+  assert_eq!(snap_mid.voter_cfg.as_ref().map(|vc| vc.cfg_epoch), Some(1));
+  assert_eq!(
+    snap_mid.pending_cfg.as_ref().map(|vc| vc.cfg_epoch),
+    Some(2)
+  );
 
   // Self-consistent export_checkpoint(None) after compaction recovers cleanly.
   let exported = recovered.export_checkpoint(None);
@@ -630,7 +723,7 @@ fn cs1_04_recover_preserves_intermediate_epoch_cfg_history_and_export_self_consi
   assert_eq!(
     recovered
       .step(Input::InstallSnapshot(Snapshot::new(
-        Slot(8),
+        Slot(fin_eff + 2),
         b"missing-cfg".to_vec(),
       )))
       .unwrap_err(),

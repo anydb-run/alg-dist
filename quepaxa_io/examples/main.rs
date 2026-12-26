@@ -34,7 +34,7 @@ fn apply_actions(
       Action::Commit { slot, payload, .. } => commit_li.push((node, slot, payload)),
       Action::Skip { .. }
       | Action::SnapshotInstalled(_)
-      | Action::ConfigChanged(_)
+      | Action::ConfigChanged { .. }
       | Action::Dropped { .. }
       | Action::NeedSnapshot { .. } => {}
     }

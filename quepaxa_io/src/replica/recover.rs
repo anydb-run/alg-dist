@@ -2,7 +2,7 @@
 
 use std::{cmp::Ordering, collections::BTreeMap};
 
-use super::types::RegisterEntry;
+use super::types::{CFG_LAG, RegisterEntry};
 use crate::{
   config::{ConfigCmd, VoterConfig},
   durable::{PersistRecord, Snapshot},
@@ -13,6 +13,15 @@ use crate::{
 
 fn is_valid_snap_cfg(vc: &VoterConfig, through: Slot) -> bool {
   vc.effective_slot <= Slot(through.0.saturating_add(1))
+}
+
+fn is_valid_pending_snap_cfg(pc: &VoterConfig, base: Option<&VoterConfig>, through: Slot) -> bool {
+  let Some(vc) = base else {
+    return false;
+  };
+  pc.cfg_epoch == vc.cfg_epoch.saturating_add(1)
+    && pc.effective_slot > Slot(through.0.saturating_add(1))
+    && pc.effective_slot <= Slot(through.0.saturating_add(CFG_LAG))
 }
 
 impl Replica {
@@ -40,14 +49,18 @@ impl Replica {
 
   fn replay_records(&mut self, records: &[PersistRecord], tick_now: u64) -> ConsensusResult<()> {
     self.tick_now = tick_now;
+    let mut max_seen_inc = 0_u64;
     let mut meta_snap_through: Option<Option<Slot>> = None;
     let mut meta_voter_cfg: Option<VoterConfig> = None;
-    let mut snap_cfg_seen: Option<(Slot, Option<VoterConfig>)> = None;
+    let mut snap_cfg_seen: Option<(Slot, Option<VoterConfig>, Option<VoterConfig>)> = None;
     let mut reg_idx_map: BTreeMap<Slot, usize> = BTreeMap::new();
     let mut decided_idx_map: BTreeMap<Slot, usize> = BTreeMap::new();
 
     for (idx, rec) in records.iter().enumerate() {
       match rec {
+        PersistRecord::Incarnation(inc) => {
+          max_seen_inc = max_seen_inc.max(*inc);
+        }
         PersistRecord::Meta {
           member_li,
           tick_now: rec_tick,
@@ -85,12 +98,18 @@ impl Replica {
           if !snap.verify() {
             return Err(ConsensusErr::CorruptSnapshot);
           }
+          self.merge_snap_watermarks(&snap.origin_watermarks);
+          for &(origin, inc, _) in &snap.origin_watermarks {
+            if origin == self.self_id {
+              max_seen_inc = max_seen_inc.max(inc);
+            }
+          }
           let through = snap.through_slot;
           if snap_cfg_seen
             .as_ref()
-            .is_none_or(|(prev, _)| through >= *prev)
+            .is_none_or(|(prev, ..)| through >= *prev)
           {
-            snap_cfg_seen = Some((through, snap.voter_cfg.clone()));
+            snap_cfg_seen = Some((through, snap.voter_cfg.clone(), snap.pending_cfg.clone()));
           }
           if self.snap_through.is_none_or(|prev| through > prev) {
             self.snap_through = Some(through);
@@ -102,6 +121,14 @@ impl Replica {
           decided_idx_map.retain(|&s, _| s > through);
         }
         PersistRecord::Register { slot, register } => {
+          for p in [&register.first, &register.agg, &register.prev_agg]
+            .into_iter()
+            .flatten()
+          {
+            if p.key.origin == self.self_id {
+              max_seen_inc = max_seen_inc.max(p.key.incarnation);
+            }
+          }
           if self.snap_through.is_none_or(|s| *slot > s) {
             self.register_map.insert(
               *slot,
@@ -115,7 +142,9 @@ impl Replica {
           }
         }
         PersistRecord::Decided { slot, proposal } => {
+          self.note_origin_key(proposal.key);
           if proposal.key.origin == self.self_id {
+            max_seen_inc = max_seen_inc.max(proposal.key.incarnation);
             self.next_seq = self.next_seq.max(proposal.key.seq.saturating_add(1));
           }
           if self.snap_through.is_none_or(|s| *slot > s) {
@@ -135,7 +164,7 @@ impl Replica {
       }
     }
 
-    let snap_through_seen = snap_cfg_seen.as_ref().map(|(s, _)| *s);
+    let snap_through_seen = snap_cfg_seen.as_ref().map(|(s, ..)| *s);
     match (meta_snap_through, snap_through_seen) {
       (Some(meta_st), snap_st) if meta_st != snap_st => {
         return Err(ConsensusErr::SnapshotMetaMismatch {
@@ -159,9 +188,9 @@ impl Replica {
 
     // Install snapshot baseline configuration first so intermediate ConfigCmd entries
     // above snap_through reconstruct the full cfg_history in strictly ascending order.
-    if let Some((through, snap_cfg)) = snap_cfg_seen {
-      if let Some(svc) = snap_cfg {
-        if !is_valid_snap_cfg(&svc, through) {
+    if let Some((through, snap_cfg, pending_cfg)) = snap_cfg_seen {
+      if let Some(svc) = &snap_cfg {
+        if !is_valid_snap_cfg(svc, through) {
           return Err(ConsensusErr::CorruptSnapshot);
         }
         if let Some(mvc) = &meta_voter_cfg
@@ -170,13 +199,19 @@ impl Replica {
         {
           return Err(ConsensusErr::CorruptSnapshot);
         }
-        self.install_committed_cfg(svc);
+        self.schedule_committed_cfg(svc.clone());
       } else if let Some(mvc) = &meta_voter_cfg {
         if is_valid_snap_cfg(mvc, through) {
-          self.install_committed_cfg(mvc.clone());
+          self.schedule_committed_cfg(mvc.clone());
         } else if mvc.cfg_epoch > 0 {
           return Err(ConsensusErr::CorruptSnapshot);
         }
+      }
+      if let Some(pc) = pending_cfg {
+        if !is_valid_pending_snap_cfg(&pc, snap_cfg.as_ref(), through) {
+          return Err(ConsensusErr::CorruptSnapshot);
+        }
+        self.schedule_committed_cfg(pc);
       }
     }
 
@@ -185,7 +220,7 @@ impl Replica {
       .range(..Slot(self.durable_next_commit_slot))
       .filter_map(|(&slot, proposal)| {
         let cmd = ConfigCmd::decode(&proposal.payload)?;
-        (cmd.cfg_epoch() > self.committed_cfg.cfg_epoch).then_some((slot, cmd))
+        (cmd.cfg_epoch() > self.latest_cfg().cfg_epoch).then_some((slot, cmd))
       })
       .collect();
     let mut installed_epochs: Vec<(Slot, usize, u64)> =
@@ -202,13 +237,15 @@ impl Replica {
       }
     }
 
+    let _ = self.activate_effective_cfgs();
+
     if let Some(mvc) = &meta_voter_cfg {
       match mvc.cfg_epoch.cmp(&self.committed_cfg.cfg_epoch) {
         Ordering::Greater => {
           if mvc.effective_slot > Slot(self.durable_next_commit_slot) {
             return Err(ConsensusErr::MemberMismatch);
           }
-          self.install_committed_cfg(mvc.clone());
+          self.install_active_cfg(mvc.clone());
         }
         Ordering::Equal => {
           if self.committed_cfg != *mvc {
@@ -260,6 +297,10 @@ impl Replica {
       }
     }
 
+    self.incarnation = max_seen_inc
+      .checked_add(1)
+      .ok_or(ConsensusErr::InvalidConfig)?;
+    self.incarnation_persisted = false;
     self.rng.mix_seed(self.next_seq, self.tick_now);
     Ok(())
   }
@@ -273,6 +314,7 @@ impl Replica {
       snap_through,
       self.durable_next_commit_slot,
       self.committed_cfg.clone(),
+      self.incarnation,
     )
   }
 
@@ -282,8 +324,9 @@ impl Replica {
     snap_through: Option<Slot>,
     next_commit_slot: u64,
     voter_cfg: VoterConfig,
+    incarnation: u64,
   ) -> Vec<PersistRecord> {
-    let mut records = Vec::with_capacity(2 + self.register_map.len() + self.decided_map.len());
+    let mut records = Vec::with_capacity(3 + self.register_map.len() + self.decided_map.len());
     records.push(PersistRecord::Meta {
       member_li: self.initial_voter_li.clone(),
       tick_now: self.tick_now,
@@ -292,6 +335,7 @@ impl Replica {
       snap_through,
       voter_cfg: Some(voter_cfg),
     });
+    records.push(PersistRecord::Incarnation(incarnation));
     if let Some(s) = snap {
       records.push(PersistRecord::Snapshot(s));
     }

@@ -124,7 +124,7 @@ impl ReconfigSim {
         }
         Action::NeedSnapshot { .. }
         | Action::SnapshotInstalled(_)
-        | Action::ConfigChanged(_)
+        | Action::ConfigChanged { .. }
         | Action::Dropped { .. } => {}
       }
     }

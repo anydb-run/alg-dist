@@ -83,7 +83,7 @@ fn drain_holding_decided(
   OK
 }
 
-fn run_ar21_01_counterexample1(use_higher_slot_reject: bool) -> Void {
+fn run_ar21_01_counterexample1(probe_higher_step_peer: bool) -> Void {
   let (a, b, c, d, e, f) = (
     NodeId(1),
     NodeId(2),
@@ -124,7 +124,7 @@ fn run_ar21_01_counterexample1(use_higher_slot_reject: bool) -> Void {
     .propose(b"v2-slot-4".to_vec())?;
   sim.apply_act(c, c4);
   drain_holding_decided(&mut sim, Slot(3), &mut held_decided_s3, c, Slot(4))?;
-  // Clear queued Decided(3, v1) before delivering v2-slot-4 / HigherSlotReject(3, 4).
+  // Clear queued Decided(3, v1) before probing Slot(3) with Joint.
   sim
     .queue
     .retain(|env| !matches!(&env.msg, Msg::Decided { slot: Slot(3), .. }));
@@ -141,8 +141,8 @@ fn run_ar21_01_counterexample1(use_higher_slot_reject: bool) -> Void {
     PersistRecord::Register { slot: Slot(3), register } if register.contains_config()
   )));
 
-  if use_higher_slot_reject {
-    // Variant B: Isolate C so B cannot learn Decided(3, v1) from C; D sends HigherSlotReject(3, 4, 0) to B.
+  if probe_higher_step_peer {
+    // Variant B: Isolate C so B cannot learn Decided(3, v1) from C; D replies with step=6, prev_agg=v1.
     sim.heal();
     sim.isolate(&[c], &[a, b, d, e, f]);
     let joint_to_d = Envelope {
@@ -154,7 +154,11 @@ fn run_ar21_01_counterexample1(use_higher_slot_reject: bool) -> Void {
         cfg_epoch: 0,
         proposal: Proposal {
           priority: 100,
-          key: ValueKey { origin: b, seq: 99 },
+          key: ValueKey {
+            origin: b,
+            incarnation: 0,
+            seq: 99,
+          },
           payload: ConfigCmd::Joint {
             cfg_epoch: 1,
             old_li: vec![a, b, c, d, e],
@@ -164,24 +168,23 @@ fn run_ar21_01_counterexample1(use_higher_slot_reject: bool) -> Void {
         },
       },
     };
-    let d_rej = sim
+    let d_acts = sim
       .replica_map
       .get_mut(&d)
       .unwrap()
       .step(Input::Msg(joint_to_d))?;
-    assert!(d_rej.iter().any(|act| matches!(
-      act,
-      Action::Send(Envelope {
-        to,
-        msg: Msg::HigherSlotReject {
-          rejected_slot: Slot(3),
-          higher_slot: Slot(4),
-          cfg_epoch: 0,
-        },
-        ..
-      }) if *to == b
-    )));
-    sim.apply_act(d, d_rej);
+    assert!(d_acts.iter().any(|act| {
+      match act {
+        Action::Send(env) => {
+          env.to == b && matches!(env.msg, Msg::RecordReply { slot: Slot(3), .. })
+        }
+        Action::Persist { then, .. } => then
+          .iter()
+          .any(|env| env.to == b && matches!(env.msg, Msg::RecordReply { slot: Slot(3), .. })),
+        _ => false,
+      }
+    }));
+    sim.apply_act(d, d_acts);
   } else {
     // Variant A: Deliver Decided(4, v2) to B while delaying Decided(3, v1), then isolate C and heal {A,B,D,E}.
     let dec4_env = Envelope {
@@ -191,7 +194,11 @@ fn run_ar21_01_counterexample1(use_higher_slot_reject: bool) -> Void {
         slot: Slot(4),
         proposal: Proposal {
           priority: LEADER_PRIORITY,
-          key: ValueKey { origin: c, seq: 2 },
+          key: ValueKey {
+            origin: c,
+            incarnation: 0,
+            seq: 2,
+          },
           payload: b"v2-slot-4".to_vec(),
         },
       },
@@ -266,10 +273,10 @@ fn ar21_01_counterexample2_joint_not_split_brained_by_higher_slot_reject() -> Vo
   sim.apply_act(c, c_joint);
   drain_holding_decided(&mut sim, Slot(3), &mut held_decided_s3, c, Slot(3))?;
   assert_eq!(sim.replica_map[&c].committed_slot(), Some(Slot(3)));
-  assert_eq!(sim.replica_map[&c].committed_cfg().cfg_epoch, 1);
+  assert_eq!(sim.replica_map[&c].latest_cfg().cfg_epoch, 1);
   assert_eq!(sim.replica_map[&d].committed_slot(), Some(Slot(2)));
 
-  // B holds uncommitted register[4] = v2 and sends HigherSlotReject(3, 4, 0) to A.
+  // B holds uncommitted register[4] = v2 while A checks duplicate local Joint initiation.
   let b_s4 = sim
     .replica_map
     .get_mut(&b)
@@ -283,7 +290,11 @@ fn ar21_01_counterexample2_joint_not_split_brained_by_higher_slot_reject() -> Vo
         cfg_epoch: 0,
         proposal: Proposal {
           priority: 88,
-          key: ValueKey { origin: e, seq: 77 },
+          key: ValueKey {
+            origin: e,
+            incarnation: 0,
+            seq: 77,
+          },
           payload: b"v2-uncommitted".to_vec(),
         },
       },
@@ -300,20 +311,6 @@ fn ar21_01_counterexample2_joint_not_split_brained_by_higher_slot_reject() -> Vo
   assert_eq!(reconfig_err, ConsensusErr::ReconfigInProgress);
   sim.heal();
   sim.isolate(&[c], &[a, b, d, e, f]);
-  let rej_acts = sim
-    .replica_map
-    .get_mut(&a)
-    .unwrap()
-    .step(Input::Msg(Envelope {
-      from: b,
-      to: a,
-      msg: Msg::HigherSlotReject {
-        rejected_slot: Slot(3),
-        higher_slot: Slot(4),
-        cfg_epoch: 0,
-      },
-    }))?;
-  sim.apply_act(a, rej_acts);
 
   sim.settle(16);
   sim.heal();
@@ -339,13 +336,16 @@ fn ar21_01_counterexample2_joint_not_split_brained_by_higher_slot_reject() -> Vo
     )));
   }
 
-  // Dedicated scenario where A initiates an un-decided local Joint proposer at Slot(3)
-  // before HigherSlotReject(3, 4) arrives from B.
+  // Dedicated scenario where A initiates a local Joint proposer at Slot(3) alongside in-flight Slot(4) on B.
   let mut sim2 = setup_6node_seeded(a, &[a, b, c, d, e], f)?;
   sim2.isolate(&[b, e], &[a, c, d, f]);
   let s4_prop = Proposal {
     priority: 88,
-    key: ValueKey { origin: e, seq: 77 },
+    key: ValueKey {
+      origin: e,
+      incarnation: 0,
+      seq: 77,
+    },
     payload: b"v2-uncommitted".to_vec(),
   };
   let b2_s4 = sim2
@@ -371,20 +371,6 @@ fn ar21_01_counterexample2_joint_not_split_brained_by_higher_slot_reject() -> Vo
   assert!(has_slot_req(&a2_joint, Slot(3), true));
   sim2.apply_act(a, a2_joint);
   sim2.heal();
-  let a2_rej = sim2
-    .replica_map
-    .get_mut(&a)
-    .unwrap()
-    .step(Input::Msg(Envelope {
-      from: b,
-      to: a,
-      msg: Msg::HigherSlotReject {
-        rejected_slot: Slot(3),
-        higher_slot: Slot(4),
-        cfg_epoch: 0,
-      },
-    }))?;
-  sim2.apply_act(a, a2_rej);
   sim2.settle(16);
   for id in [a, b, c, d, e, f] {
     assert!(!sim2.replica_map[&id].is_fenced());

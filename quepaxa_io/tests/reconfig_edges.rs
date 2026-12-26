@@ -69,7 +69,7 @@ impl EdgeCluster {
         Action::Commit { .. }
         | Action::Skip { .. }
         | Action::SnapshotInstalled(_)
-        | Action::ConfigChanged(_)
+        | Action::ConfigChanged { .. }
         | Action::NeedSnapshot { .. } => {}
       }
     }
@@ -119,26 +119,41 @@ fn cs1_02_retained_voter_clears_stale_proposers_and_epoch_tags_registers() -> Vo
   let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
   let mut rep_b = Replica::new(cfg_for(b, &[a, b, c]))?;
 
-  // Node B (stays voter in Joint & Finalize) pipelines 3 epoch-0 proposals at slots 0, 1, 2.
-  let mut pids = Vec::new();
-  let (_k0, a0) = rep_b.propose(b"slot0-v0".to_vec())?;
-  let (k1, a1) = rep_b.propose(b"slot1-v0".to_vec())?;
-  let (k2, a2) = rep_b.propose(b"slot2-v0".to_vec())?;
-  for act in a0.into_iter().chain(a1).chain(a2) {
+  // Receive an epoch-0 RecordReq at Slot(CFG_LAG) BEFORE learning Joint@Slot(0), leaving stale
+  // epoch-0 Register state at Slot(CFG_LAG).
+  let eff = Slot(quepaxa_io::CFG_LAG);
+  let stale_r = rep_b.step(Input::Msg(Envelope {
+    from: a,
+    to: b,
+    msg: Msg::RecordReq {
+      slot: eff,
+      step: FIRST_STEP,
+      cfg_epoch: 0,
+      proposal: Proposal {
+        priority: LEADER_PRIORITY,
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 77,
+        },
+        payload: b"stale-epoch0-before-joint".to_vec(),
+      },
+    },
+  }))?;
+  for act in stale_r {
     if let Action::Persist { id, .. } = act {
-      pids.push(id);
+      let _ = rep_b.step(Input::Persisted(id))?;
     }
   }
-  for pid in pids {
-    let _ = rep_b.step(Input::Persisted(pid))?;
-  }
 
-  // Leader A decides Joint([A,B,C] -> [A,B,D], cfg_epoch=1) at slot 0 and notifies B.
+  // Bring B up to durable slot 63 with Joint([A,B,C] -> [A,B,D], cfg_epoch=1) decided at Slot(0)
+  // so Joint activates at Slot(CFG_LAG) == Slot(64).
   let joint_cmd = ConfigCmd::Joint {
     cfg_epoch: 1,
     old_li: vec![a, b, c],
     new_li: vec![a, b, d],
   };
+  let mut init_pids = Vec::new();
   let dec0 = rep_b.step(Input::Msg(Envelope {
     from: a,
     to: b,
@@ -146,51 +161,111 @@ fn cs1_02_retained_voter_clears_stale_proposers_and_epoch_tags_registers() -> Vo
       slot: Slot(0),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: a, seq: 1 },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 1,
+        },
         payload: joint_cmd.encode(),
       },
     },
   }))?;
-
-  let mut emitted = Vec::new();
   for act in dec0 {
     if let Action::Persist { id, .. } = act {
-      emitted.extend(rep_b.step(Input::Persisted(id))?);
+      init_pids.push(id);
     }
   }
-  assert!(emitted.contains(&Action::Dropped {
-    key: k1,
-    slot: Some(Slot(1)),
-    reason: DropReason::Preempted,
-  }));
-  assert!(emitted.contains(&Action::Dropped {
-    key: k2,
-    slot: Some(Slot(2)),
-    reason: DropReason::Preempted,
-  }));
+  for s in 1..quepaxa_io::CFG_LAG - 1 {
+    let dec_pad = rep_b.step(Input::Msg(Envelope {
+      from: a,
+      to: b,
+      msg: Msg::Decided {
+        slot: Slot(s),
+        proposal: Proposal {
+          priority: LEADER_PRIORITY,
+          key: ValueKey {
+            origin: a,
+            incarnation: 0,
+            seq: s + 1,
+          },
+          payload: ConfigCmd::encode_noop(),
+        },
+      },
+    }))?;
+    for act in dec_pad {
+      if let Action::Persist { id, .. } = act {
+        init_pids.push(id);
+      }
+    }
+  }
+  for pid in init_pids {
+    let _ = rep_b.step(Input::Persisted(pid))?;
+  }
+  assert_eq!(rep_b.committed_cfg().cfg_epoch, 0);
+  assert_eq!(rep_b.next_commit_slot(), Slot(quepaxa_io::CFG_LAG - 1));
+
+  // Node B can propose Slot(63) under epoch 0 before effective_slot, while Slot(64) is gated until activation.
+  let (_k63, a63) = rep_b.propose(b"slot63-v0".to_vec())?;
+  for act in a63 {
+    if let Action::Persist { id, .. } = act {
+      let _ = rep_b.step(Input::Persisted(id))?;
+    }
+  }
+  assert_eq!(
+    rep_b.propose(b"slot64-blocked".to_vec()).unwrap_err(),
+    ConsensusErr::ReconfigInProgress
+  );
+
+  // Slot(63) commits -> Joint([A,B,C] -> [A,B,D], cfg_epoch=1) activates at Slot(CFG_LAG).
+  let dec63 = rep_b.step(Input::Msg(Envelope {
+    from: a,
+    to: b,
+    msg: Msg::Decided {
+      slot: Slot(quepaxa_io::CFG_LAG - 1),
+      proposal: Proposal {
+        priority: LEADER_PRIORITY,
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: quepaxa_io::CFG_LAG,
+        },
+        payload: ConfigCmd::encode_noop(),
+      },
+    },
+  }))?;
+
+  for act in dec63 {
+    if let Action::Persist { id, .. } = act {
+      let _ = rep_b.step(Input::Persisted(id))?;
+    }
+  }
   assert_eq!(rep_b.committed_cfg().cfg_epoch, 1);
 
-  // Epoch-1 RecordReq at slot 1 must hit a clean register, not the stale epoch-0 proposal.
+  // Epoch-1 RecordReq at effective_slot must hit a clean register, not the stale epoch-0 proposal.
   let fin_cmd = ConfigCmd::Finalize {
     cfg_epoch: 2,
     new_li: vec![a, b, d],
   };
   let fin_prop = Proposal {
     priority: LEADER_PRIORITY - 1,
-    key: ValueKey { origin: a, seq: 2 },
+    key: ValueKey {
+      origin: a,
+      incarnation: 0,
+      seq: quepaxa_io::CFG_LAG + 1,
+    },
     payload: fin_cmd.encode(),
   };
-  let rec1_acts = rep_b.step(Input::Msg(Envelope {
+  let rec_eff_acts = rep_b.step(Input::Msg(Envelope {
     from: a,
     to: b,
     msg: Msg::RecordReq {
-      slot: Slot(1),
+      slot: eff,
       step: FIRST_STEP,
       cfg_epoch: 1,
       proposal: fin_prop.clone(),
     },
   }))?;
-  let reply_summary = rec1_acts
+  let reply_summary = rec_eff_acts
     .iter()
     .find_map(|act| match act {
       Action::Persist { then, .. } => then.iter().find_map(|env| match &env.msg {
@@ -205,39 +280,61 @@ fn cs1_02_retained_voter_clears_stale_proposers_and_epoch_tags_registers() -> Vo
     Some(fin_prop.key)
   );
 
-  // Recovering from a WAL where Register(slot=1) predates Decided(0, Joint) must also purge stale state.
+  // Recovering from a WAL where Register(eff) predates Decided(0..CFG_LAG) must also purge stale state.
   let mut stale_reg = Register::default();
   stale_reg.record(
     FIRST_STEP,
     Proposal {
       priority: LEADER_PRIORITY,
-      key: ValueKey { origin: b, seq: 99 },
+      key: ValueKey {
+        origin: b,
+        incarnation: 0,
+        seq: 99,
+      },
       payload: b"stale-epoch0-val".to_vec(),
     },
   );
-  let wal = vec![
+  let mut wal = vec![
     PersistRecord::Register {
-      slot: Slot(1),
+      slot: eff,
       register: stale_reg,
     },
     PersistRecord::Decided {
       slot: Slot(0),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: a, seq: 1 },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: 1,
+        },
         payload: joint_cmd.encode(),
       },
     },
-    PersistRecord::CommitFrontier {
-      next_commit_slot: 1,
-    },
   ];
+  for s in 1..quepaxa_io::CFG_LAG {
+    wal.push(PersistRecord::Decided {
+      slot: Slot(s),
+      proposal: Proposal {
+        priority: LEADER_PRIORITY,
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: s + 1,
+        },
+        payload: ConfigCmd::encode_noop(),
+      },
+    });
+  }
+  wal.push(PersistRecord::CommitFrontier {
+    next_commit_slot: quepaxa_io::CFG_LAG,
+  });
   let mut rec_b = Replica::recover(cfg_for(b, &[a, b, c]), &wal, 10)?;
   let rec_reply_acts = rec_b.step(Input::Msg(Envelope {
     from: a,
     to: b,
     msg: Msg::RecordReq {
-      slot: Slot(1),
+      slot: eff,
       step: FIRST_STEP,
       cfg_epoch: 1,
       proposal: fin_prop.clone(),
@@ -368,7 +465,11 @@ fn cs1_06_uncompacted_log_range_scan_proposer_dedup_and_rng_diversity() -> Void 
       slot: Slot(s),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: a, seq: s },
+        key: ValueKey {
+          origin: a,
+          incarnation: 0,
+          seq: s,
+        },
         payload: b"x".to_vec(),
       },
     });
@@ -395,6 +496,7 @@ fn cs1_06_uncompacted_log_range_scan_proposer_dedup_and_rng_diversity() -> Void 
           priority: LEADER_PRIORITY - 1,
           key: ValueKey {
             origin: b,
+            incarnation: 0,
             seq: i + 1,
           },
           payload: b"req".to_vec(),
@@ -434,7 +536,11 @@ fn cs1_06_uncompacted_log_range_scan_proposer_dedup_and_rng_diversity() -> Void 
   let mut rng = quepaxa_io::PriorityRng::new(b);
   let prop = Proposal {
     priority: 0,
-    key: ValueKey { origin: b, seq: 1 },
+    key: ValueKey {
+      origin: b,
+      incarnation: 0,
+      seq: 1,
+    },
     payload: b"dedup".to_vec(),
   };
   let mut sp = SlotProposer::new_with_epoch(

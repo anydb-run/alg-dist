@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use aok::{OK, Void};
 use memento_hash::NodeId;
 use quepaxa_io::{
-  Action, ConfigCmd, Envelope, FIRST_STEP, Input, LEADER_PRIORITY, Msg, PersistId, PersistMode,
-  Proposal, Replica, Slot, Snapshot, Summary, ValueKey,
+  Action, ConfigCmd, Envelope, FIRST_STEP, Input, LEADER_PRIORITY, Msg, PersistId, Proposal,
+  Replica, Slot, Snapshot, Summary, ValueKey,
 };
 
 use super::{
@@ -37,7 +37,11 @@ fn step_decided(
       slot,
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: from, seq },
+        key: ValueKey {
+          origin: from,
+          incarnation: 0,
+          seq,
+        },
         payload: payload.to_vec(),
       },
     },
@@ -62,7 +66,7 @@ pub fn has_slot_req(acts: &[Action], slot: Slot, cfg_only: bool) -> bool {
 }
 
 #[test]
-fn ar21_01_unpersisted_abort_window_drives_gap_after_persisted_without_oscillation() -> Void {
+fn ar21_01_joint_at_slot0_with_uncommitted_slot1_converges_via_cfg_lag() -> Void {
   let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3));
   let mut sim = ReconfigSim::new(&[a, b, c]);
   sim.isolate(&[c], &[a, b]);
@@ -80,78 +84,28 @@ fn ar21_01_unpersisted_abort_window_drives_gap_after_persisted_without_oscillati
         step: FIRST_STEP,
         cfg_epoch: 0,
         proposal: Proposal {
-          priority: 55,
-          key: ValueKey { origin: c, seq: 11 },
+          priority: LEADER_PRIORITY,
+          key: ValueKey {
+            origin: c,
+            incarnation: 0,
+            seq: 11,
+          },
           payload: b"v2-after-unpersisted".to_vec(),
         },
       },
     }))?;
   sim.apply_act(b, b_s1);
 
-  // A initiates begin_reconfig([a, b]) at Slot(0), holding A's Persist un-acked (unpersisted_slots[0]).
+  // Plan A: A initiates begin_reconfig([a, b]) at Slot(0); effective_slot = CFG_LAG so Slot(1) proceeds cleanly.
   let a_reconf = sim
     .replica_map
     .get_mut(&a)
     .unwrap()
     .begin_reconfig(vec![a, b])?;
-  let mut a_pids = Vec::new();
-  for act in a_reconf {
-    if let Action::Persist {
-      id, mode, records, ..
-    } = act
-    {
-      if matches!(mode, PersistMode::Append) {
-        sim.disk_map.get_mut(&a).unwrap().extend(records);
-      }
-      a_pids.push(id);
-    }
-  }
-  assert!(!a_pids.is_empty());
-
-  // HigherSlotReject(0, 1, 0) arrives on A while Slot(0) is still in unpersisted_slots.
-  let rej_acts = sim
-    .replica_map
-    .get_mut(&a)
-    .unwrap()
-    .step(Input::Msg(Envelope {
-      from: b,
-      to: a,
-      msg: Msg::HigherSlotReject {
-        rejected_slot: Slot(0),
-        higher_slot: Slot(1),
-        cfg_epoch: 0,
-      },
-    }))?;
-  assert!(
-    !rej_acts
-      .iter()
-      .any(|act| matches!(act, Action::Persist { .. })),
-    "unpersisted Slot(0) must defer gap drive until Persisted"
-  );
-  sim.apply_act(a, rej_acts);
-
-  // Ack A's pending Persist: must immediately emit NOOP RecordReq(0, 4) without oscillating back to Joint.
-  let mut post_persist = Vec::new();
-  for pid in a_pids {
-    post_persist.extend(
-      sim
-        .replica_map
-        .get_mut(&a)
-        .unwrap()
-        .step(Input::Persisted(pid))?,
-    );
-  }
-  assert!(
-    has_slot_req(&post_persist, Slot(0), false),
-    "Input::Persisted must resume deferred NOOP gap drive, got {post_persist:?}"
-  );
-  sim.apply_act(a, post_persist);
+  assert!(has_slot_req(&a_reconf, Slot(0), true));
+  sim.apply_act(a, a_reconf);
 
   sim.settle(20);
-  assert_eq!(
-    sim.decided_by_slot[&Slot(0)],
-    BTreeSet::from([ConfigCmd::encode_noop()])
-  );
   assert_eq!(
     sim.decided_by_slot[&Slot(1)],
     BTreeSet::from([b"v2-after-unpersisted".to_vec()])
@@ -172,18 +126,26 @@ fn ar21_02_stale_record_reply_ignored_without_aborting_proposer_or_reject() -> V
   let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
   let mut rep = Replica::new(cfg_for(b, &[a, b, c]))?;
 
-  // Start non-config proposal at Slot(0) first, then populate Slot(1) so has_slot_above(Slot(0)) is true.
+  // Start non-config proposal at Slot(0) first, then populate Slot(1).
   let (_own_key, p0_acts) = rep.propose(b"app-op-0".to_vec())?;
   let _ = ack_all(&mut rep, p0_acts, &mut Vec::new());
   step_decided(&mut rep, a, b, Slot(1), 1, b"slot1-above")?;
   let foreign = Proposal {
     priority: LEADER_PRIORITY - 2,
-    key: ValueKey { origin: c, seq: 2 },
+    key: ValueKey {
+      origin: c,
+      incarnation: 0,
+      seq: 2,
+    },
     payload: b"contender-op".to_vec(),
   };
   let alt = Proposal {
     priority: LEADER_PRIORITY - 1,
-    key: ValueKey { origin: a, seq: 3 },
+    key: ValueKey {
+      origin: a,
+      incarnation: 0,
+      seq: 3,
+    },
     payload: b"alt-op".to_vec(),
   };
   let step_inputs = [
@@ -214,7 +176,11 @@ fn ar21_02_stale_record_reply_ignored_without_aborting_proposer_or_reject() -> V
   // Deliver stale RecordReply(req_step=4, step=4, first=Joint) while proposer is at step 8.
   let joint_prop = Proposal {
     priority: LEADER_PRIORITY,
-    key: ValueKey { origin: a, seq: 9 },
+    key: ValueKey {
+      origin: a,
+      incarnation: 0,
+      seq: 9,
+    },
     payload: ConfigCmd::Joint {
       cfg_epoch: 1,
       old_li: vec![a, b, c],
@@ -337,31 +303,10 @@ fn ar21_03_ctrl_frame_validation_and_const_noop() -> Void {
 }
 
 #[test]
-fn ar31_03_step_persisted_with_accounts_cleared_gap_and_drain_before_reconfig() -> Void {
+fn ar31_03_step_persisted_with_accounts_drain_before_reconfig() -> Void {
   let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
 
-  // 1. Deferred gap drive runs during `step_persisted_with` on `cleared_slots` without oscillation.
-  let mut rep = Replica::new(cfg_for(a, &[a, b, c]))?;
-  let pid_joint = first_pid(&rep.begin_reconfig(vec![a, b])?);
-  let rej_acts = rep.step(Input::Msg(Envelope {
-    from: b,
-    to: a,
-    msg: Msg::HigherSlotReject {
-      rejected_slot: Slot(0),
-      higher_slot: Slot(1),
-      cfg_epoch: 0,
-    },
-  }))?;
-  assert!(
-    !rej_acts
-      .iter()
-      .any(|act| matches!(act, Action::Persist { .. }))
-  );
-  let cleared_acts = rep.step_persisted_with(pid_joint, |_| true)?;
-  assert!(has_slot_req(&cleared_acts, Slot(0), false));
-  assert!(!has_slot_req(&cleared_acts, Slot(0), true));
-
-  // 2. `step_persisted_with` passes exact prior `emitted_persists` to `can_drive_reconfig`.
+  // `step_persisted_with` passes exact prior `emitted_persists` to `can_drive_reconfig`.
   for allow_reconfig in [false, true] {
     let mut r2 = Replica::new(cfg_for(a, &[a, b, c]))?;
     step_decided(&mut r2, b, a, Slot(2), 2, b"slot-2")?;

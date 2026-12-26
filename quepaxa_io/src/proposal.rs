@@ -34,14 +34,16 @@ pub const LEADER_PRIORITY: u64 = u64::MAX;
 pub struct ValueKey {
   /// Replica that originated the proposal.
   pub origin: NodeId,
-  /// Strictly increasing sequence number at `origin`.
+  /// Monotonically increasing instance incarnation at `origin`.
+  pub incarnation: u64,
+  /// Strictly increasing sequence number within `incarnation` at `origin`.
   pub seq: u64,
 }
 
 /// Value paired with a consensus priority, totally ordered by `(priority, key)`.
 ///
-/// Equality and ordering intentionally ignore `payload`: a [`ValueKey`]
-/// identifies exactly one immutable payload cluster-wide.
+/// Equality and ordering intentionally ignore `payload`: a `(origin, incarnation, seq)`
+/// [`ValueKey`] identifies one immutable payload across restarts and clean-disk rejoins.
 #[derive(Debug, Clone)]
 pub struct Proposal {
   /// Priority assigned for the current step.

@@ -167,7 +167,11 @@ fn ar12_03_stale_record_reply_without_proposer_causes_zero_amplification() -> Vo
       slot: Slot(1),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: b, seq: 1 },
+        key: ValueKey {
+          origin: b,
+          incarnation: 0,
+          seq: 1,
+        },
         payload: b"decided-slot-1".to_vec(),
       },
     },
@@ -180,7 +184,11 @@ fn ar12_03_stale_record_reply_without_proposer_causes_zero_amplification() -> Vo
 
   let joint_prop = Proposal {
     priority: LEADER_PRIORITY,
-    key: ValueKey { origin: b, seq: 2 },
+    key: ValueKey {
+      origin: b,
+      incarnation: 0,
+      seq: 2,
+    },
     payload: ConfigCmd::Joint {
       cfg_epoch: 1,
       old_li: vec![a, b, c],
@@ -307,7 +315,11 @@ fn ar12_03_five_node_unpersisted_joint_and_catchup_no_mem_disk_divergence() -> V
           Slot(4),
           Proposal {
             priority: LEADER_PRIORITY,
-            key: ValueKey { origin: c, seq: 2 },
+            key: ValueKey {
+              origin: c,
+              incarnation: 1,
+              seq: 2,
+            },
             payload: b"decided-s4".to_vec(),
           },
         )],
@@ -386,8 +398,12 @@ fn ar12_02_three_node_uncommitted_higher_slot_breaks_deadlock_and_completes_reco
   // Isolate C so only {A, B} survive, and hold B's Slot(6) persist in unpersisted_slots during A's Joint req.
   sim.isolate(&[c], &[a, b, d]);
   let s6_prop = Proposal {
-    priority: 42,
-    key: ValueKey { origin: c, seq: 99 },
+    priority: LEADER_PRIORITY,
+    key: ValueKey {
+      origin: c,
+      incarnation: 0,
+      seq: 99,
+    },
     payload: b"pending-slot-6".to_vec(),
   };
   let b_s6_acts = sim
@@ -429,34 +445,27 @@ fn ar12_02_three_node_uncommitted_higher_slot_breaks_deadlock_and_completes_reco
     .find(|env| env.to == b && matches!(env.msg, Msg::RecordReq { slot: Slot(5), .. }))
     .cloned()
     .expect("A must send RecordReq(5, Joint) to B");
-  let b_reject_acts = sim
+  let b_reply_acts = sim
     .replica_map
     .get_mut(&b)
     .unwrap()
     .step(Input::Msg(joint_to_b))?;
   assert!(
-    b_reject_acts.iter().any(|act| matches!(
+    b_reply_acts.iter().any(|act| matches!(
       act,
-      Action::Send(Envelope {
-        to,
-        msg: Msg::HigherSlotReject {
-          rejected_slot: Slot(5),
-          higher_slot: Slot(6),
-          cfg_epoch: 0,
-        },
-        ..
-      }) if *to == a
+      Action::Persist { then, .. }
+        if then.iter().any(|env| matches!(env.msg, Msg::RecordReply { slot: Slot(5), .. }))
     )),
-    "B in unpersisted_slots window must still emit HigherSlotReject(5, 6), got {b_reject_acts:?}"
+    "Plan A: B must accept RecordReq(5, Joint) under epoch 0 without HigherSlotReject: {b_reply_acts:?}"
   );
-  sim.apply_act(b, b_reject_acts);
+  sim.apply_act(b, b_reply_acts);
   let _ = sim
     .replica_map
     .get_mut(&b)
     .unwrap()
     .step(Input::Persisted(b_s6_pid))?;
 
-  // Finite ticks must break the {A, B} interlock, commit Slot(5) Skip + Slot(6) v2, and finish ABD reconfig.
+  // Finite ticks must commit Slot(5) Joint, fill gap Slot(6) with v2, and finish ABD reconfig.
   sim.settle(24);
   assert!(
     sim.replica_map[&a].committed_slot().unwrap() >= Slot(8),
@@ -472,8 +481,7 @@ fn ar12_02_three_node_uncommitted_higher_slot_breaks_deadlock_and_completes_reco
     assert_eq!(sim.replica_map[&id].member_li(), &[a, b, d]);
   }
 
-  // Also test message-reordering: B's RecordReq(slot, Noop) reaches A BEFORE HigherSlotReject,
-  // so B receives A's RecordReply(first=Joint) while holding uncommitted higher register_map[slot+1].
+  // Also test message-reordering while B holds uncommitted higher register_map[slot+1].
   let mut sim2 = ReconfigSim::new(&[a, b, c]);
   sim2.isolate(&[c], &[a, b]);
   let b_reg1 = sim2
@@ -489,7 +497,11 @@ fn ar12_02_three_node_uncommitted_higher_slot_breaks_deadlock_and_completes_reco
         cfg_epoch: 0,
         proposal: Proposal {
           priority: 33,
-          key: ValueKey { origin: c, seq: 11 },
+          key: ValueKey {
+            origin: c,
+            incarnation: 0,
+            seq: 11,
+          },
           payload: b"reordered-v2".to_vec(),
         },
       },
@@ -509,38 +521,12 @@ fn ar12_02_three_node_uncommitted_higher_slot_breaks_deadlock_and_completes_reco
     .cloned()
     .unwrap();
   sim2.queue.clear();
-  let b_rej = sim2
+  let b_acts = sim2
     .replica_map
     .get_mut(&b)
     .unwrap()
     .step(Input::Msg(req0))?;
-  sim2.apply_act(b, b_rej);
-  // Deliver B's RecordReq(0, Noop) to A BEFORE B's HigherSlotReject(0, 1).
-  let mut deferred_reject = Vec::new();
-  while let Some(env) = sim2.queue.pop_front() {
-    if matches!(env.msg, Msg::HigherSlotReject { .. }) {
-      deferred_reject.push(env);
-      continue;
-    }
-    let to = env.to;
-    let acts = sim2
-      .replica_map
-      .get_mut(&to)
-      .unwrap()
-      .step(Input::Msg(env))?;
-    sim2.apply_act(to, acts);
-  }
-  // Deliver A's RecordReply(first=Joint) to B first, then deliver deferred HigherSlotReject to A.
-  while let Some(env) = sim2.queue.pop_front() {
-    let to = env.to;
-    let acts = sim2
-      .replica_map
-      .get_mut(&to)
-      .unwrap()
-      .step(Input::Msg(env))?;
-    sim2.apply_act(to, acts);
-  }
-  sim2.queue.extend(deferred_reject);
+  sim2.apply_act(b, b_acts);
   sim2.settle(20);
   assert!(sim2.replica_map[&a].committed_slot().unwrap() >= Slot(3));
   assert_eq!(sim2.replica_map[&a].committed_cfg().cfg_epoch, 2);
@@ -566,8 +552,12 @@ fn ar12_02_five_node_uncommitted_higher_slot_breaks_deadlock_and_completes_recon
   // Isolate {D, E} after D places undecided Slot(6) into B and C's registers (not A).
   sim.isolate(&[d, e], &[a, b, c]);
   let s6_prop = Proposal {
-    priority: 77,
-    key: ValueKey { origin: d, seq: 88 },
+    priority: LEADER_PRIORITY,
+    key: ValueKey {
+      origin: d,
+      incarnation: 0,
+      seq: 88,
+    },
     payload: b"n5-pending-6".to_vec(),
   };
   for target in [b, c] {
@@ -661,7 +651,11 @@ fn ar12_04_gap_scan_stops_at_uncommitted_config() -> Void {
       cfg_epoch: 0,
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: b, seq: 1 },
+        key: ValueKey {
+          origin: b,
+          incarnation: 0,
+          seq: 1,
+        },
         payload: ConfigCmd::Joint {
           cfg_epoch: 1,
           old_li: vec![a, b, c],
@@ -672,7 +666,7 @@ fn ar12_04_gap_scan_stops_at_uncommitted_config() -> Void {
     },
   };
   // Keep Slot(0) unpersisted while Decided(Slot(4)) advances max_active = 4;
-  // drive_stalled_gaps must break at Slot(0) and emit zero Persist for Slot(1..=3).
+  // under Plan A (CFG_LAG = 64), drive_stalled_gaps skips unpersisted Slot(0) and fills Slot(1..=3).
   let _ = rep.step(Input::Msg(joint_req))?;
   let dec4 = rep.step(Input::Msg(Envelope {
     from: b,
@@ -681,8 +675,12 @@ fn ar12_04_gap_scan_stops_at_uncommitted_config() -> Void {
       slot: Slot(4),
       proposal: Proposal {
         priority: LEADER_PRIORITY,
-        key: ValueKey { origin: b, seq: 2 },
-        payload: b"blocked-above-cfg".to_vec(),
+        key: ValueKey {
+          origin: b,
+          incarnation: 0,
+          seq: 2,
+        },
+        payload: b"lagged-above-cfg".to_vec(),
       },
     },
   }))?;
@@ -691,16 +689,20 @@ fn ar12_04_gap_scan_stops_at_uncommitted_config() -> Void {
       let _ = rep.step(Input::Persisted(id))?;
     }
   }
+  let mut gap_persisted_slots = Vec::new();
   for _ in 0..8 {
     let tick_acts = rep.step(Input::Tick)?;
-    assert!(
-      !tick_acts.iter().any(|act| matches!(
-        act,
-        Action::Persist { records, .. }
-          if records.iter().any(|r| matches!(r, PersistRecord::Register { slot, .. } if *slot > Slot(0)))
-      )),
-      "drive_stalled_gaps must stop at uncommitted config Slot(0), got {tick_acts:?}"
-    );
+    for act in tick_acts {
+      if let Action::Persist { records, .. } = act {
+        for r in records {
+          if let PersistRecord::Register { slot, .. } = r {
+            assert_ne!(slot, Slot(0), "unpersisted Slot(0) must not be driven");
+            gap_persisted_slots.push(slot);
+          }
+        }
+      }
+    }
   }
+  assert_eq!(gap_persisted_slots, vec![Slot(1), Slot(2), Slot(3)]);
   OK
 }

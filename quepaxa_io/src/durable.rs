@@ -35,8 +35,12 @@ pub struct Snapshot {
   pub state_byte: Vec<u8>,
   /// IEEE CRC32 checksum computed over `state_byte`.
   pub crc32: u32,
-  /// Committed voter configuration governing slots after `through_slot`, when recorded.
+  /// Committed voter configuration governing `through_slot + 1`, when recorded.
   pub voter_cfg: Option<VoterConfig>,
+  /// Scheduled future voter configuration taking effect within `through_slot + CFG_LAG`, when pending.
+  pub pending_cfg: Option<VoterConfig>,
+  /// Sorted unique `(origin, max_incarnation, max_seq)` watermarks covered by `0..=through_slot`.
+  pub origin_watermarks: Vec<(NodeId, u64, u64)>,
 }
 
 impl Snapshot {
@@ -49,6 +53,8 @@ impl Snapshot {
       state_byte,
       crc32: checksum,
       voter_cfg: None,
+      pending_cfg: None,
+      origin_watermarks: Vec::new(),
     }
   }
 
@@ -61,18 +67,44 @@ impl Snapshot {
       state_byte,
       crc32: checksum,
       voter_cfg: Some(voter_cfg),
+      pending_cfg: None,
+      origin_watermarks: Vec::new(),
     }
   }
 
-  /// Verifies that `crc32` matches `state_byte` and any embedded voter configuration is valid.
+  /// Attaches a scheduled future configuration taking effect after `through_slot + 1`.
+  #[must_use]
+  pub fn with_pending_cfg(mut self, pending_cfg: Option<VoterConfig>) -> Self {
+    self.pending_cfg = pending_cfg;
+    self
+  }
+
+  /// Attaches sorted `(origin, max_incarnation, max_seq)` watermarks covered by this snapshot.
+  #[must_use]
+  pub fn with_origin_watermarks(mut self, mut origin_watermarks: Vec<(NodeId, u64, u64)>) -> Self {
+    origin_watermarks.sort_unstable_by_key(|(id, ..)| *id);
+    self.origin_watermarks = origin_watermarks;
+    self
+  }
+
+  /// Verifies checksum, embedded voter configurations, and sorted unique origin watermarks.
   #[must_use]
   #[inline]
   pub fn verify(&self) -> bool {
+    let watermarks_ok = self
+      .origin_watermarks
+      .windows(2)
+      .all(|pair| pair[0].0 < pair[1].0);
     crc32(&self.state_byte) == self.crc32
       && self
         .voter_cfg
         .as_ref()
         .is_none_or(|vc| vc.validate().is_ok())
+      && self
+        .pending_cfg
+        .as_ref()
+        .is_none_or(|pc| pc.validate().is_ok())
+      && watermarks_ok
   }
 }
 
@@ -101,6 +133,8 @@ impl PersistMode {
 /// Durable record emitted by [`crate::Replica`] and replayed by [`crate::Replica::recover`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PersistRecord {
+  /// Monotonically increasing local replica incarnation persisted before proposing.
+  Incarnation(u64),
   /// Full recorder register state for `slot` after a durable mutation.
   Register {
     /// Target log slot.

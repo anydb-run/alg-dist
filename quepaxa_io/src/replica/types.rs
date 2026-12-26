@@ -16,6 +16,9 @@ pub const MAX_WITNESS_MEMBER: usize = 15;
 /// Maximum slot gap allowed ahead of `next_commit_slot` for pipelined recording.
 pub(super) const MAX_PIPELINE_GAP: u64 = 64;
 
+/// Fixed reconfiguration activation lag matching the pipeline window (`effective_slot = slot + CFG_LAG`).
+pub const CFG_LAG: u64 = MAX_PIPELINE_GAP;
+
 /// Configuration for a single witness [`crate::Replica`].
 #[derive(Debug, Clone)]
 pub struct ConsensusCfg {
@@ -94,8 +97,13 @@ pub enum Action {
   },
   /// Installed peer snapshot reached durable storage and replaced local state through `through_slot`.
   SnapshotInstalled(Snapshot),
-  /// Committed voter configuration transitioned at `effective_slot`.
-  ConfigChanged(VoterConfig),
+  /// Committed voter configuration decided at `decided_slot` (`None` when installed via snapshot).
+  ConfigChanged {
+    /// Log slot where the reconfiguration command was decided, if committed locally via WAL.
+    decided_slot: Option<Slot>,
+    /// Committed voter configuration taking effect at `effective_slot`.
+    cfg: VoterConfig,
+  },
   /// Local proposal dropped without emitting [`Action::Commit`].
   Dropped {
     /// Unique key of the local proposal.
@@ -135,6 +143,7 @@ impl StepBuf {
 }
 
 pub(super) enum PersistEffect {
+  Incarnation(u64),
   Commits {
     entries: Vec<(Slot, ValueKey, Vec<u8>)>,
     new_next_commit: u64,
@@ -160,8 +169,10 @@ pub(super) struct RegisterEntry {
 pub(super) enum ReconfigStage {
   WaitingCatchup,
   JointInFlight { slot: Slot },
+  JointWaitingEffective { effective_slot: Slot },
   JointCommitted,
   FinalizeInFlight { slot: Slot },
+  FinalizeWaitingEffective { effective_slot: Slot },
 }
 
 #[derive(Debug, Clone)]

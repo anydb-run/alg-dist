@@ -4,26 +4,42 @@ use memento_hash::NodeId;
 
 use super::{
   Replica,
-  types::{Action, PendingReconfig, ReconfigStage},
+  types::{Action, CFG_LAG, MAX_PIPELINE_GAP, PendingReconfig, ReconfigStage, StepBuf},
 };
 use crate::{
   config::{ConfigCmd, VoterConfig, VoterPhase, normalize_voter_li},
+  durable::PersistRecord,
   error::{ConsensusErr, ConsensusResult},
   msg::{Envelope, Msg},
-  proposal::{Proposal, Slot},
+  proposal::{Proposal, Slot, ValueKey},
   proposer::{ProposerRole, QuorumSpec, SlotProposer},
 };
 
 const DRAIN_CATCHUP_GAP: u64 = 4;
 
 impl Replica {
-  /// Returns the committed voter configuration currently governing new slots.
+  /// Returns the committed voter configuration currently active at `next_commit_slot`.
   #[inline]
   pub const fn committed_cfg(&self) -> &VoterConfig {
     &self.committed_cfg
   }
 
-  /// Returns `true` when `node` holds voting rights in the committed configuration.
+  /// Returns the latest committed voter configuration in `cfg_history` (may still be waiting out `CFG_LAG`).
+  #[inline]
+  pub fn latest_cfg(&self) -> &VoterConfig {
+    match self.cfg_history.last() {
+      Some(cfg) => cfg,
+      None => &self.committed_cfg,
+    }
+  }
+
+  /// Returns `true` when a committed reconfiguration is waiting to reach its `effective_slot`.
+  #[inline]
+  pub fn has_pending_effective_config(&self) -> bool {
+    self.latest_cfg().effective_slot > Slot(self.durable_next_commit_slot)
+  }
+
+  /// Returns `true` when `node` holds voting rights in the active committed configuration.
   #[inline]
   #[must_use]
   pub fn is_voter(&self, node: NodeId) -> bool {
@@ -37,13 +53,18 @@ impl Replica {
     self.learner_set.contains(&node)
   }
 
-  /// Returns all peers requiring network communication (voters, pending config voters, and learners).
+  /// Returns all peers requiring network communication (active/scheduled voters, pending config voters, and learners).
   #[must_use]
   pub fn comm_peer_li(&self) -> Vec<NodeId> {
     self.collect_peer_li(self.committed_cfg.voter_li())
   }
 
   fn collect_peer_li(&self, mut out: Vec<NodeId>) -> Vec<NodeId> {
+    for cfg in &self.cfg_history {
+      if cfg.effective_slot > Slot(self.durable_next_commit_slot) {
+        out.extend(cfg.voter_li());
+      }
+    }
     if let Some(reconf) = &self.reconfig_state {
       out.extend_from_slice(&reconf.target_li);
     }
@@ -172,7 +193,7 @@ impl Replica {
     Ok(out)
   }
 
-  /// Finalizes an already-committed `Joint` configuration into `Single { new_li }`.
+  /// Finalizes an already-committed and active `Joint` configuration into `Single { new_li }`.
   pub fn propose_finalize(&mut self) -> ConsensusResult<Vec<Action>> {
     if self.fenced {
       return Err(ConsensusErr::Fenced);
@@ -182,10 +203,13 @@ impl Replica {
     }
     let VoterPhase::Joint { new_li, .. } = &self.committed_cfg.phase else {
       return Err(ConsensusErr::InvalidReconfig(
-        "propose_finalize requires committed Joint phase",
+        "propose_finalize requires active Joint phase",
       ));
     };
-    if self.has_uncommitted_work() || self.has_uncommitted_config() {
+    if self.has_uncommitted_work()
+      || self.has_uncommitted_config()
+      || self.has_pending_effective_config()
+    {
       return Err(ConsensusErr::ReconfigInProgress);
     }
     let new_li = new_li.clone();
@@ -218,8 +242,10 @@ impl Replica {
       return Err(ConsensusErr::NotVoter(self.self_id));
     }
     if self.committed_cfg.is_joint()
+      || self.latest_cfg().is_joint()
       || self.reconfig_state.is_some()
       || self.has_uncommitted_config()
+      || self.has_pending_effective_config()
     {
       return Err(ConsensusErr::ReconfigInProgress);
     }
@@ -285,43 +311,25 @@ impl Replica {
   }
 
   pub(super) fn has_uncommitted_config(&self) -> bool {
-    self.has_uncommitted_config_before(None)
-  }
-
-  pub(super) fn uncommitted_config_slot_below(&self, slot: Slot) -> bool {
-    self.has_uncommitted_config_before(Some(slot))
-  }
-
-  pub(super) fn has_uncommitted_config_before(&self, end: Option<Slot>) -> bool {
     let start = Slot(self.durable_next_commit_slot);
-    if let Some(limit) = end
-      && limit <= start
+    if self
+      .decided_map
+      .range(start..)
+      .any(|(_, p)| ConfigCmd::is_config_payload(&p.payload))
     {
-      return false;
-    }
-    let decided_hit = match end {
-      Some(limit) => self
-        .decided_map
-        .range(start..limit)
-        .any(|(_, p)| ConfigCmd::is_config_payload(&p.payload)),
-      None => self
-        .decided_map
-        .range(start..)
-        .any(|(_, p)| ConfigCmd::is_config_payload(&p.payload)),
-    };
-    if decided_hit {
       return true;
     }
-    let reg_hit = self.register_map.iter().any(|(&s, entry)| {
-      s >= start && end.is_none_or(|limit| s < limit) && entry.register.contains_config()
-    });
-    if reg_hit {
+    if self
+      .register_map
+      .iter()
+      .any(|(&s, entry)| s >= start && entry.register.contains_config())
+    {
       return true;
     }
     self
       .proposer_map
       .iter()
-      .any(|(&s, p)| s >= start && end.is_none_or(|limit| s < limit) && p.is_config_proposal())
+      .any(|(&s, p)| s >= start && p.is_config_proposal())
   }
 
   pub(super) fn create_slot_proposer(
@@ -360,11 +368,22 @@ impl Replica {
       return;
     }
     let Some(reconf) = self.reconfig_state.clone() else {
+      if self.has_pending_effective_config()
+        && self.proposer_map.is_empty()
+        && self.unpersisted_slots.is_empty()
+        && self.committed_cfg.preferred_leader() == Some(self.self_id)
+      {
+        let eff = self.latest_cfg().effective_slot;
+        self.drive_reconfig_padding(eff, out);
+      }
       return;
     };
     match reconf.stage {
       ReconfigStage::WaitingCatchup => {
-        if !self.committed_cfg.is_voter(self.self_id) || self.committed_cfg.is_joint() {
+        if !self.committed_cfg.is_voter(self.self_id)
+          || self.committed_cfg.is_joint()
+          || self.has_pending_effective_config()
+        {
           return;
         }
         let live_gate = self.committed_slot();
@@ -392,8 +411,11 @@ impl Replica {
         }
       }
       ReconfigStage::JointInFlight { .. } => {}
+      ReconfigStage::JointWaitingEffective { effective_slot } => {
+        self.drive_reconfig_padding(effective_slot, out);
+      }
       ReconfigStage::JointCommitted => {
-        if !reconf.auto_finalize {
+        if !reconf.auto_finalize || self.has_pending_effective_config() {
           return;
         }
         let VoterPhase::Joint { new_li, .. } = &self.committed_cfg.phase else {
@@ -415,7 +437,63 @@ impl Replica {
         }
       }
       ReconfigStage::FinalizeInFlight { .. } => {}
+      ReconfigStage::FinalizeWaitingEffective { effective_slot } => {
+        self.drive_reconfig_padding(effective_slot, out);
+      }
     }
+  }
+
+  fn drive_reconfig_padding(&mut self, effective_slot: Slot, out: &mut Vec<Action>) {
+    if self.fenced || self.durable_next_commit_slot >= effective_slot.0 {
+      return;
+    }
+    let start = self.next_open_slot().0;
+    let end = effective_slot
+      .0
+      .min(self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP));
+    if start >= end {
+      return;
+    }
+    let mut buf = StepBuf::new(self.next_commit_slot);
+    if !self.incarnation_persisted {
+      buf
+        .dur_rec
+        .push(PersistRecord::Incarnation(self.incarnation));
+    }
+    let noop_payload = ConfigCmd::encode_noop();
+    let mut launched = false;
+    for raw in start..end {
+      let slot = Slot(raw);
+      if !self.config_at(slot).is_voter(self.self_id) {
+        break;
+      }
+      let seq = self.next_seq;
+      let key = ValueKey {
+        origin: self.self_id,
+        incarnation: self.incarnation,
+        seq,
+      };
+      let value = Proposal {
+        priority: 0,
+        key,
+        payload: noop_payload.clone(),
+      };
+      let Ok(proposer) = self.create_slot_proposer(slot, ProposerRole::Follower, value) else {
+        out.extend(self.fence());
+        return;
+      };
+      self.next_seq = self.next_seq.saturating_add(1);
+      self.note_known_slot(slot);
+      self.proposer_map.insert(slot, proposer);
+      self.drive_proposer_local(slot, &mut buf);
+      launched = true;
+    }
+    if launched {
+      buf.dur_rec.push(PersistRecord::Seq {
+        next_seq: self.next_seq,
+      });
+    }
+    self.flush_step_buf(buf, out);
   }
 
   fn submit_config_cmd(&mut self, cmd: ConfigCmd, out: &mut Vec<Action>) -> ConsensusResult<Slot> {
@@ -429,22 +507,68 @@ impl Replica {
     slot: Slot,
     cmd: ConfigCmd,
   ) -> ConsensusResult<Option<VoterConfig>> {
-    let effective_slot = Slot(slot.0.saturating_add(1));
-    if cmd.cfg_epoch() <= self.committed_cfg.cfg_epoch {
+    let effective_slot = Slot(slot.0.saturating_add(CFG_LAG));
+    if cmd.cfg_epoch() <= self.latest_cfg().cfg_epoch {
       return Ok(None);
     }
     let next_cfg = cmd.into_voter_config(effective_slot);
     next_cfg.validate()?;
-    self.install_committed_cfg(next_cfg.clone());
+    self.schedule_committed_cfg(next_cfg.clone());
     Ok(Some(next_cfg))
   }
 
-  pub(super) fn install_committed_cfg(&mut self, next_cfg: VoterConfig) {
-    if next_cfg.cfg_epoch <= self.committed_cfg.cfg_epoch {
+  pub(super) fn schedule_committed_cfg(&mut self, next_cfg: VoterConfig) {
+    if next_cfg.cfg_epoch <= self.latest_cfg().cfg_epoch {
       return;
     }
-    self.committed_cfg = next_cfg.clone();
-    self.cfg_history.push(next_cfg);
+    self.cfg_history.push(next_cfg.clone());
+    if let Some(reconf) = &mut self.reconfig_state {
+      let clear = match (&reconf.stage, &next_cfg.phase) {
+        (_, VoterPhase::Single { voter_li }) if *voter_li == reconf.target_li => {
+          reconf.stage = ReconfigStage::FinalizeWaitingEffective {
+            effective_slot: next_cfg.effective_slot,
+          };
+          false
+        }
+        (
+          ReconfigStage::WaitingCatchup | ReconfigStage::JointInFlight { .. },
+          VoterPhase::Joint { new_li, .. },
+        ) if *new_li == reconf.target_li => {
+          reconf.stage = ReconfigStage::JointWaitingEffective {
+            effective_slot: next_cfg.effective_slot,
+          };
+          false
+        }
+        _ => true,
+      };
+      if clear {
+        self.reconfig_state = None;
+      }
+    }
+  }
+
+  pub(super) fn activate_effective_cfgs(&mut self) -> Option<VoterConfig> {
+    let horizon = Slot(self.durable_next_commit_slot);
+    let target = self
+      .cfg_history
+      .iter()
+      .rfind(|cfg| cfg.effective_slot <= horizon)
+      .cloned()?;
+    if target.cfg_epoch <= self.committed_cfg.cfg_epoch {
+      return None;
+    }
+    self.install_active_cfg(target.clone());
+    Some(target)
+  }
+
+  pub(super) fn install_active_cfg(&mut self, active_cfg: VoterConfig) {
+    if active_cfg.cfg_epoch <= self.committed_cfg.cfg_epoch {
+      return;
+    }
+    self.committed_cfg = active_cfg;
+    if self.latest_cfg().cfg_epoch < self.committed_cfg.cfg_epoch {
+      self.cfg_history.push(self.committed_cfg.clone());
+    }
     self.member_li = self.committed_cfg.voter_li();
     self.member_set.clear();
     for &id in &self.member_li {
@@ -466,17 +590,22 @@ impl Replica {
         (_, VoterPhase::Single { .. })
         | (ReconfigStage::WaitingCatchup, VoterPhase::Joint { .. }) => true,
         (
-          ReconfigStage::JointInFlight { .. } | ReconfigStage::JointCommitted,
+          ReconfigStage::JointInFlight { .. }
+          | ReconfigStage::JointWaitingEffective { .. }
+          | ReconfigStage::JointCommitted,
           VoterPhase::Joint { new_li, .. },
         ) => {
-          if *new_li == reconf.target_li {
+          if *new_li == reconf.target_li && reconf.auto_finalize {
             reconf.stage = ReconfigStage::JointCommitted;
             false
           } else {
             true
           }
         }
-        (ReconfigStage::FinalizeInFlight { .. }, VoterPhase::Joint { .. }) => false,
+        (
+          ReconfigStage::FinalizeInFlight { .. } | ReconfigStage::FinalizeWaitingEffective { .. },
+          VoterPhase::Joint { .. },
+        ) => false,
       };
       if clear {
         self.reconfig_state = None;
@@ -497,6 +626,9 @@ impl Replica {
     node != self.self_id
       && (self.member_set.contains(&node)
         || self.learner_set.contains(&node)
+        || self.cfg_history.iter().any(|cfg| {
+          cfg.effective_slot > Slot(self.durable_next_commit_slot) && cfg.is_voter(node)
+        })
         || self
           .reconfig_state
           .as_ref()

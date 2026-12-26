@@ -60,6 +60,7 @@ fn ar31_01_repeated_higher_slot_reject_preserves_noop_proposer_and_seq() {
               priority: LEADER_PRIORITY,
               key: ValueKey {
                 origin: a,
+                incarnation: 1,
                 seq: s + 1,
               },
               payload: format!("seed-{s}").into_bytes(),
@@ -84,74 +85,49 @@ fn ar31_01_repeated_higher_slot_reject_preserves_noop_proposer_and_seq() {
     .unwrap();
   let _ = ack_all(&mut rep, catchup_d, &mut disk);
 
-  // Initiate reconfiguration at Slot(5): register[5] persists Joint at FIRST_STEP.
+  // Plan A: Reconfiguration at Slot(5) proceeds directly under cfg_epoch 0 (effective_slot = 5 + CFG_LAG).
+  // Repeated higher-slot Decided(6) notices must not start a duplicate gap proposer or allocate extra Seq.
   let reconf_acts = rep.begin_reconfig(vec![a, b, d]).unwrap();
+  let joint_req = all_envelopes(&reconf_acts)
+    .into_iter()
+    .find(|e| matches!(e.msg, Msg::RecordReq { slot: Slot(5), .. }))
+    .expect("begin_reconfig must emit Joint RecordReq at Slot(5)");
+  let initial_joint_key = match &joint_req.msg {
+    Msg::RecordReq { proposal, .. } => proposal.key,
+    _ => panic!("expected RecordReq"),
+  };
   let _ = ack_all(&mut rep, reconf_acts, &mut disk);
-
-  // First HigherSlotReject(5, 6, 0) from B aborts Joint and starts NOOP proposer at Slot(5).
-  let rej1 = rep
-    .step(Input::Msg(Envelope {
-      from: b,
-      to: a,
-      msg: Msg::HigherSlotReject {
-        rejected_slot: Slot(5),
-        higher_slot: Slot(6),
-        cfg_epoch: 0,
-      },
-    }))
-    .unwrap();
-  let first_envs = all_envelopes(&rej1);
-  assert!(
-    first_envs
-      .iter()
-      .any(|e| matches!(&e.msg, Msg::CatchUpReq { from_slot: Slot(5) })),
-    "first reject should emit CatchUpReq, got {first_envs:?}"
-  );
-  let initial_noop_key = first_envs
-    .iter()
-    .find_map(|e| match &e.msg {
-      Msg::RecordReq {
-        slot: Slot(5),
-        step: FIRST_STEP,
-        proposal,
-        ..
-      } if ConfigCmd::is_noop_payload(&proposal.payload) => Some(proposal.key),
-      _ => None,
-    })
-    .expect("first reject must start NOOP proposer at Slot(5)");
-  let _ = ack_all(&mut rep, rej1, &mut disk);
   let seq_records_before = disk
     .iter()
     .filter(|r| matches!(r, PersistRecord::Seq { .. }))
     .count();
 
-  // Repeated HigherSlotRejects from B and C must not remove the active NOOP proposer,
-  // must not persist new Seq records, and must not re-send CatchUpReq.
+  // Repeated Decided(6) notifications from B and C must not replace active Slot(5) Joint proposer or allocate Seq.
   for from in [b, c, b, c] {
-    let dup_rej = rep
+    let dup_dec = rep
       .step(Input::Msg(Envelope {
         from,
         to: a,
-        msg: Msg::HigherSlotReject {
-          rejected_slot: Slot(5),
-          higher_slot: Slot(6),
-          cfg_epoch: 0,
+        msg: Msg::Decided {
+          slot: Slot(6),
+          proposal: Proposal {
+            priority: LEADER_PRIORITY,
+            key: ValueKey {
+              origin: b,
+              incarnation: 0,
+              seq: 80,
+            },
+            payload: b"decided-s6".to_vec(),
+          },
         },
       }))
       .unwrap();
-    let recs = all_records(&dup_rej);
+    let recs = all_records(&dup_dec);
     assert!(
       !recs.iter().any(|r| matches!(r, PersistRecord::Seq { .. })),
-      "repeated HigherSlotReject must not allocate new seq: {recs:?}"
+      "Decided(6) must not allocate new seq for active Slot(5) proposer: {recs:?}"
     );
-    let envs = all_envelopes(&dup_rej);
-    assert!(
-      !envs
-        .iter()
-        .any(|e| matches!(&e.msg, Msg::CatchUpReq { .. })),
-      "repeated HigherSlotReject must not re-emit CatchUpReq: {envs:?}"
-    );
-    let _ = ack_all(&mut rep, dup_rej, &mut disk);
+    let _ = ack_all(&mut rep, dup_dec, &mut disk);
   }
   let seq_records_after = disk
     .iter()
@@ -170,15 +146,15 @@ fn ar31_01_repeated_higher_slot_reject_preserves_noop_proposer_and_seq() {
         ..
       } = env.msg
       {
-        assert!(ConfigCmd::is_noop_payload(&proposal.payload));
-        assert_eq!(proposal.key, initial_noop_key);
+        assert!(ConfigCmd::is_config_payload(&proposal.payload));
+        assert_eq!(proposal.key, initial_joint_key);
       }
     }
   }
 }
 
 #[test]
-fn ar31_01_higher_slot_reject_preserves_active_user_proposal_and_fast_path() {
+fn ar31_01_concurrent_joint_record_preserves_active_user_proposal_and_fast_path() {
   let (a, b, c, d, e) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5));
   let mut rep = Replica::new(cfg_for(a, &[a, b, c, d, e])).unwrap();
   let mut disk = Vec::new();
@@ -222,7 +198,11 @@ fn ar31_01_higher_slot_reject_preserves_active_user_proposal_and_fast_path() {
         cfg_epoch: 0,
         proposal: Proposal {
           priority: 100,
-          key: ValueKey { origin: c, seq: 99 },
+          key: ValueKey {
+            origin: c,
+            incarnation: 0,
+            seq: 99,
+          },
           payload: ConfigCmd::Joint {
             cfg_epoch: 1,
             old_li: vec![a, b, c, d, e],
@@ -234,23 +214,6 @@ fn ar31_01_higher_slot_reject_preserves_active_user_proposal_and_fast_path() {
     }))
     .unwrap();
   let _ = ack_all(&mut rep, joint_req, &mut disk);
-
-  // Deliver HigherSlotReject(0, 1, 0) from B while v1 is active on proposer_map[0].
-  let rej = rep
-    .step(Input::Msg(Envelope {
-      from: b,
-      to: a,
-      msg: Msg::HigherSlotReject {
-        rejected_slot: Slot(0),
-        higher_slot: Slot(1),
-        cfg_epoch: 0,
-      },
-    }))
-    .unwrap();
-  assert!(
-    rej.is_empty(),
-    "active user proposal must ignore HigherSlotReject without dropping proposer: {rej:?}"
-  );
 
   // 3rd matching reply from D must still complete Leader fast path using prior B + A + D votes.
   let r_d = rep
@@ -321,7 +284,8 @@ fn ar31_01_compacted_effective_slot_not_aborted_and_auto_finalize_completes() {
     .expect("begin_reconfig must emit Joint RecordReq at Slot(0)");
   let _ = ack_all(&mut rep, begin_acts, &mut disk);
 
-  // Commit Joint at Slot(0) -> effective_slot = Slot(1) and auto_finalize starts Finalize at Slot(1).
+  // Commit Joint at Slot(0) -> latest_cfg().effective_slot = Slot(CFG_LAG).
+  let eff = quepaxa_io::CFG_LAG;
   let j_dec = rep
     .step(Input::Msg(Envelope {
       from: b,
@@ -337,17 +301,17 @@ fn ar31_01_compacted_effective_slot_not_aborted_and_auto_finalize_completes() {
     }))
     .unwrap();
   let _ = ack_all(&mut rep, j_dec, &mut disk);
-  assert!(matches!(
-    rep.committed_cfg().phase,
-    VoterPhase::Joint { .. }
-  ));
-  assert_eq!(rep.committed_cfg().effective_slot, Slot(1));
+  assert!(rep.latest_cfg().is_joint());
+  assert_eq!(rep.latest_cfg().effective_slot, Slot(eff));
 
-  // Block Finalize at Slot(1) with Msg::Decided(Slot(2)) so Finalize aborts into JointCommitted
-  // and starts NOOP at Slot(1); re-delivering Slot(2) must not reset active NOOP(1).
+  // Decide Slot(2) ahead of Slot(1), then duplicate Decided(2) must not reset Slot(1) or emit duplicate Reqs.
   let s2_prop = Proposal {
     priority: 50,
-    key: ValueKey { origin: b, seq: 88 },
+    key: ValueKey {
+      origin: b,
+      incarnation: 0,
+      seq: 88,
+    },
     payload: b"block-s2".to_vec(),
   };
   let s2_dec = rep
@@ -390,6 +354,8 @@ fn ar31_01_compacted_effective_slot_not_aborted_and_auto_finalize_completes() {
       .any(|e| matches!(e.msg, Msg::RecordReq { slot: Slot(1), .. }))
   );
 
+  // Fill padding slots 1 and 3..=eff-1 with NOOPs, compacting through Slot(1) along the way,
+  // and verify auto_finalize submits Finalize at Slot(eff) == Slot(CFG_LAG).
   let s1_skip = rep
     .step(Input::Msg(Envelope {
       from: b,
@@ -398,88 +364,61 @@ fn ar31_01_compacted_effective_slot_not_aborted_and_auto_finalize_completes() {
         slot: Slot(1),
         proposal: Proposal {
           priority: 0,
-          key: ValueKey { origin: a, seq: 90 },
+          key: ValueKey {
+            origin: a,
+            incarnation: 0,
+            seq: 90,
+          },
           payload: ConfigCmd::encode_noop(),
         },
       },
     }))
     .unwrap();
-  let after_s1 = ack_all(&mut rep, s1_skip, &mut disk);
+  let _ = ack_all(&mut rep, s1_skip, &mut disk);
   assert_eq!(rep.committed_slot(), Some(Slot(2)));
-  assert!(all_envelopes(&after_s1).into_iter().any(|env| {
-    matches!(
-      env.msg,
-      Msg::RecordReq {
-        slot: Slot(3),
-        proposal,
-        ..
-      } if ConfigCmd::is_config_payload(&proposal.payload)
-    )
-  }));
-
-  // Block Finalize at Slot(3) with Decided(Slot(4)), compact through Slot(1),
-  // and verify Slot(1) stays compacted without stalling auto_finalize at Slot(5).
-  let s4_prop = Proposal {
-    priority: 50,
-    key: ValueKey { origin: b, seq: 89 },
-    payload: b"block-s4".to_vec(),
-  };
-  let s4_dec = rep
-    .step(Input::Msg(Envelope {
-      from: b,
-      to: a,
-      msg: Msg::Decided {
-        slot: Slot(4),
-        proposal: s4_prop.clone(),
-      },
-    }))
-    .unwrap();
-  let _ = ack_all(&mut rep, s4_dec, &mut disk);
 
   let (_snap, compact_act) = rep.compact_through(Slot(1), vec![1, 2, 3]).unwrap();
   let _ = ack_all(&mut rep, vec![compact_act], &mut disk);
   assert_eq!(rep.snap_through(), Some(Slot(1)));
 
-  let s4_dup = rep
-    .step(Input::Msg(Envelope {
-      from: b,
-      to: a,
-      msg: Msg::Decided {
-        slot: Slot(4),
-        proposal: s4_prop,
-      },
-    }))
-    .unwrap();
-  let _ = ack_all(&mut rep, s4_dup, &mut disk);
-  assert_eq!(rep.snap_through(), Some(Slot(1)));
-
-  let s3_skip = rep
-    .step(Input::Msg(Envelope {
-      from: b,
-      to: a,
-      msg: Msg::Decided {
-        slot: Slot(3),
-        proposal: Proposal {
-          priority: 0,
-          key: ValueKey { origin: a, seq: 91 },
-          payload: ConfigCmd::encode_noop(),
+  let mut after_pad = Vec::new();
+  for s in 3..eff {
+    let pad_dec = rep
+      .step(Input::Msg(Envelope {
+        from: b,
+        to: a,
+        msg: Msg::Decided {
+          slot: Slot(s),
+          proposal: Proposal {
+            priority: 0,
+            key: ValueKey {
+              origin: a,
+              incarnation: 0,
+              seq: 90 + s,
+            },
+            payload: ConfigCmd::encode_noop(),
+          },
         },
-      },
-    }))
-    .unwrap();
-  let after_s3 = ack_all(&mut rep, s3_skip, &mut disk);
-  let finalize_sent = all_envelopes(&after_s3).into_iter().any(|env| {
+      }))
+      .unwrap();
+    after_pad.extend(ack_all(&mut rep, pad_dec, &mut disk));
+  }
+  assert!(matches!(
+    rep.committed_cfg().phase,
+    VoterPhase::Joint { .. }
+  ));
+  let finalize_sent = all_envelopes(&after_pad).into_iter().any(|env| {
     matches!(
       env.msg,
       Msg::RecordReq {
-        slot: Slot(5),
+        slot,
         proposal,
         ..
-      } if ConfigCmd::is_config_payload(&proposal.payload)
+      } if slot == Slot(eff) && ConfigCmd::is_config_payload(&proposal.payload)
     )
   });
   assert!(
     finalize_sent,
-    "auto_finalize must submit Finalize at Slot(5) after compacted effective_slot"
+    "auto_finalize must submit Finalize at Slot({eff}) after compacted Joint effective_slot"
   );
 }
