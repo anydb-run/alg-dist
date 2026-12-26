@@ -1,4 +1,3 @@
-
 [package]
 name = "auto_conc"
 version = "0.1.9"
@@ -12,20 +11,19 @@ homepage = "https://atomgit.com/anydb/alg-dist/blob/main/auto_conc/README.md"
 readme = "README.md"
 
 [package.metadata.docs.rs]
-no-default-features = true
-features = ["hio/uring"]
+all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["hio/uring"]
+default = []
 
 [dependencies]
 coarsetime = "0.1.39"
 fastrand = "2.5.0"
-hio = { version = "0.2.3", default-features = false }
+hio_exec = "0.2.4"
 
 [dev-dependencies]
 aok = "0.1.18"
 ctor = "1.0.15"
-hio = { version = "0.2.3", features = ["macro"] }
+hio_trait = "0.2.2"
 log_init = "0.1.40"

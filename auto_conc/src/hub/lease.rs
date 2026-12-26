@@ -7,7 +7,7 @@ use std::{
   time::Duration,
 };
 
-use hio::time::sleep;
+use hio_exec::sleep;
 
 use super::{Acquire, Hub, Outcome, QueuedRes, wake_all};
 
