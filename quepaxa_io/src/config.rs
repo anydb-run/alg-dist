@@ -9,7 +9,7 @@ use crate::{
   replica::MAX_WITNESS_MEMBER,
 };
 
-const CFG_MAGIC: [u8; 8] = *b"\0QPXCFG1";
+const CFG_MAGIC: [u8; 8] = *b"\0QPXCFG2";
 const KIND_JOINT: u8 = 1;
 const KIND_FINALIZE: u8 = 2;
 const KIND_NOOP: u8 = 3;
@@ -133,7 +133,7 @@ pub enum ConfigCmd {
 }
 
 impl ConfigCmd {
-  /// Serializes this reconfiguration command with magic prefix and trailing IEEE CRC32.
+  /// Serializes this reconfiguration command with magic prefix and trailing Castagnoli CRC32C.
   #[must_use]
   pub fn encode(&self) -> Vec<u8> {
     let mut buf = Vec::with_capacity(64);
@@ -181,13 +181,13 @@ impl ConfigCmd {
     })
   }
 
-  /// Returns `true` when `raw` decodes as a valid CRC32-verified [`ConfigCmd`].
+  /// Returns `true` when `raw` decodes as a valid CRC32C-verified [`ConfigCmd`].
   #[must_use]
   pub fn is_config_payload(raw: &[u8]) -> bool {
     verify_ctrl_frame(raw).is_some_and(|(kind, body)| parse_ctrl_body(kind, body).is_some())
   }
 
-  /// Encodes an internal gap-fill noop control frame using the consensus magic and CRC32 checksum.
+  /// Encodes an internal gap-fill noop control frame using the consensus magic and Castagnoli CRC32C checksum.
   #[must_use]
   pub fn encode_noop() -> Vec<u8> {
     let mut buf = Vec::with_capacity(CFG_MAGIC.len() + 1 + 4);
@@ -198,13 +198,13 @@ impl ConfigCmd {
     buf
   }
 
-  /// Returns `true` when `raw` is a valid CRC32-verified internal gap-fill noop control frame.
+  /// Returns `true` when `raw` is a valid CRC32C-verified internal gap-fill noop control frame.
   #[must_use]
   pub fn is_noop_payload(raw: &[u8]) -> bool {
     verify_ctrl_frame(raw).is_some_and(|(kind, body)| kind == KIND_NOOP && body.is_empty())
   }
 
-  /// Returns `true` when `raw` is any valid CRC32-verified internal control frame (`ConfigCmd` or gap-fill noop).
+  /// Returns `true` when `raw` is any valid CRC32C-verified internal control frame (`ConfigCmd` or gap-fill noop).
   #[must_use]
   pub fn is_reserved_payload(raw: &[u8]) -> bool {
     let Some((kind, body)) = verify_ctrl_frame(raw) else {

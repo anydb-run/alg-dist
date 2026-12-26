@@ -44,7 +44,7 @@ pub enum ConsensusErr {
     /// Next slot yet to be committed locally.
     next_commit: Slot,
   },
-  /// Snapshot CRC32 checksum verification failed.
+  /// Snapshot Castagnoli CRC32C checksum verification failed.
   #[error("snapshot checksum verification failed")]
   CorruptSnapshot,
   /// Checkpoint metadata snapshot frontier disagrees with embedded snapshot record.

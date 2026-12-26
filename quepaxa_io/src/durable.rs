@@ -34,7 +34,10 @@ pub struct Snapshot {
   pub through_slot: Slot,
   /// Opaque serialized state machine bytes.
   pub state_byte: Vec<u8>,
-  /// IEEE CRC32 checksum computed over `state_byte`.
+  /// Castagnoli CRC32C checksum computed over `state_byte`.
+  ///
+  /// Both [`crc32`] and [`crc32_slices`] compute Castagnoli CRC32C; the field name
+  /// stays `crc32` until the next cross-repo API cleanup.
   pub crc32: u32,
   /// Committed voter configuration governing `through_slot + 1`, when recorded.
   pub voter_cfg: Option<VoterConfig>,

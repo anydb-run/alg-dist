@@ -105,7 +105,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     }
   }
 
-  // Generate a committed-slot snapshot with a CRC32 checksum and an atomic-replacement action.
+  // Generate a committed-slot snapshot with a Castagnoli CRC32C checksum and an atomic-replacement action.
   if let (Some(rep), Some(disk)) = (replica_map.get_mut(&leader), disk_map.get_mut(&leader)) {
     let (snap, action) = rep.compact_through(Slot(1), b"state-v2".to_vec())?;
     if let Action::Persist { mode: PersistMode::Replace, records, .. } = action {
@@ -128,7 +128,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
 ## API
 
 - `Replica`: An IO-free witness-group replica state machine. Processes `Input` events via `step` and returns a list of `Action`s; generates a verified snapshot and atomic-replacement action via `compact_through`; recovers state from persisted records and an explicit clock via `recover`; exports a full checkpoint via `export_checkpoint`.
-- `ConsensusCfg` and `Snapshot`: Witness-group configuration parameters and a snapshot structure carrying an IEEE CRC32 checksum (`Snapshot::new`, `Snapshot::verify`, `crc32`).
+- `ConsensusCfg` and `Snapshot`: Witness-group configuration parameters and a snapshot structure carrying a Castagnoli CRC32C checksum (`Snapshot::new`, `Snapshot::verify`, `crc32`; `crc32` and `crc32_slices` use Castagnoli CRC32C).
 - `PersistId`, `PersistMode`, and `PersistRecord`: Write-ahead persistence tokens, append-or-atomic-replacement modes, and replayable persistence records (registers, resolutions, commit watermarks, sequence watermarks, snapshots, checkpoint metadata).
 - `Input` and `Action`: External input events (network envelopes, logical-clock ticks, local proposals, snapshot installations, persistence-completion acknowledgments) and pending side effects (send after write-ahead persistence, immediate send, in-order commit, snapshot request).
 - `Envelope` and `Msg`: record requests, record responses, decision notifications, catch-up, and heartbeat messages exchanged between nodes.

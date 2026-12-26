@@ -250,7 +250,7 @@ fn ar21_03_ctrl_frame_validation_and_const_noop() -> Void {
   let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3));
   let noop = ConfigCmd::encode_noop();
   assert_eq!(noop.len(), 13);
-  assert_eq!(&noop[..8], b"\0QPXCFG1");
+  assert_eq!(&noop[..8], b"\0QPXCFG2");
   assert_eq!(noop[8], 3);
   assert_eq!(&noop[9..13], &quepaxa_io::crc32(&noop[..9]).to_le_bytes());
   assert!(ConfigCmd::is_noop_payload(&noop));
@@ -275,7 +275,7 @@ fn ar21_03_ctrl_frame_validation_and_const_noop() -> Void {
   assert!(ConfigCmd::is_config_payload(&finalize));
   assert!(ConfigCmd::is_reserved_payload(&finalize));
 
-  let mut dup_members = b"\0QPXCFG1\x02".to_vec();
+  let mut dup_members = b"\0QPXCFG2\x02".to_vec();
   dup_members.extend_from_slice(&2_u64.to_le_bytes());
   dup_members.extend_from_slice(&2_u16.to_le_bytes());
   dup_members.extend_from_slice(&a.0.to_le_bytes());
@@ -286,7 +286,7 @@ fn ar21_03_ctrl_frame_validation_and_const_noop() -> Void {
   assert!(!ConfigCmd::is_reserved_payload(&dup_members));
   assert_eq!(ConfigCmd::decode(&dup_members), None);
 
-  let mut unsorted_members = b"\0QPXCFG1\x02".to_vec();
+  let mut unsorted_members = b"\0QPXCFG2\x02".to_vec();
   unsorted_members.extend_from_slice(&2_u64.to_le_bytes());
   unsorted_members.extend_from_slice(&2_u16.to_le_bytes());
   unsorted_members.extend_from_slice(&c.0.to_le_bytes());
@@ -297,7 +297,7 @@ fn ar21_03_ctrl_frame_validation_and_const_noop() -> Void {
   assert!(!ConfigCmd::is_reserved_payload(&unsorted_members));
   assert_eq!(ConfigCmd::decode(&unsorted_members), None);
 
-  let mut zero_members = b"\0QPXCFG1\x02".to_vec();
+  let mut zero_members = b"\0QPXCFG2\x02".to_vec();
   zero_members.extend_from_slice(&2_u64.to_le_bytes());
   zero_members.extend_from_slice(&0_u16.to_le_bytes());
   let zero_crc = quepaxa_io::crc32(&zero_members);
@@ -320,11 +320,27 @@ fn ar21_03_ctrl_frame_validation_and_const_noop() -> Void {
   assert!(!ConfigCmd::is_noop_payload(&tampered));
   assert!(!ConfigCmd::is_reserved_payload(&tampered));
 
-  let mut bad_kind = b"\0QPXCFG1\x7f00000000".to_vec();
+  let mut bad_kind = b"\0QPXCFG2\x7f00000000".to_vec();
   let crc = quepaxa_io::crc32(&bad_kind);
   bad_kind.extend_from_slice(&crc.to_le_bytes());
   assert!(!ConfigCmd::is_reserved_payload(&bad_kind));
   assert!(!ConfigCmd::is_reserved_payload(b"normal-app-payload"));
+
+  // Legacy v1 control frames (`\0QPXCFG1`) must never be accepted even with a valid CRC32C tail.
+  let mut legacy_noop = b"\0QPXCFG1\x03".to_vec();
+  legacy_noop.extend_from_slice(&quepaxa_io::crc32(&legacy_noop).to_le_bytes());
+  assert!(!ConfigCmd::is_noop_payload(&legacy_noop));
+  assert!(!ConfigCmd::is_reserved_payload(&legacy_noop));
+  assert_eq!(ConfigCmd::decode(&legacy_noop), None);
+
+  let mut legacy_finalize = b"\0QPXCFG1\x02".to_vec();
+  legacy_finalize.extend_from_slice(&2_u64.to_le_bytes());
+  legacy_finalize.extend_from_slice(&1_u16.to_le_bytes());
+  legacy_finalize.extend_from_slice(&a.0.to_le_bytes());
+  legacy_finalize.extend_from_slice(&quepaxa_io::crc32(&legacy_finalize).to_le_bytes());
+  assert!(!ConfigCmd::is_config_payload(&legacy_finalize));
+  assert!(!ConfigCmd::is_reserved_payload(&legacy_finalize));
+  assert_eq!(ConfigCmd::decode(&legacy_finalize), None);
   OK
 }
 
