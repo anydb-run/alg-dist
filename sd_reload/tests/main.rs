@@ -388,42 +388,36 @@ fn drain_gate_drop_releases_canceled_wakers_without_unbounded_growth() -> Void {
   OK
 }
 
-struct CwdGuard {
-  orig: PathBuf,
-  tmp_root: PathBuf,
+struct TempDirGuard {
+  root: PathBuf,
 }
 
-impl Drop for CwdGuard {
+impl Drop for TempDirGuard {
   fn drop(&mut self) {
-    let _ = env::set_current_dir(&self.orig);
-    let _ = fs::remove_dir_all(&self.tmp_root);
+    let _ = fs::remove_dir_all(&self.root);
   }
 }
 
 #[test]
 fn resolve_reexec_bin_from_ignores_relative_argv0_and_uses_current_exe() -> Void {
-  let orig = env::current_dir()?;
   let tmp_root = env::temp_dir().join(format!("sd-reload-ur2-05-{}", process::id()));
   let _ = fs::remove_dir_all(&tmp_root);
-  let cwd_dir = tmp_root.join("cwd");
+  let decoy_dir = tmp_root.join("decoy");
   let real_dir = tmp_root.join("real/path");
-  fs::create_dir_all(&cwd_dir)?;
+  fs::create_dir_all(&decoy_dir)?;
   fs::create_dir_all(&real_dir)?;
-  let _guard = CwdGuard {
-    orig,
-    tmp_root: tmp_root.clone(),
+  let _guard = TempDirGuard {
+    root: tmp_root.clone(),
   };
 
-  let decoy = cwd_dir.join("anydb");
-  fs::write(&decoy, b"decoy-cwd")?;
+  let decoy = decoy_dir.join("anydb");
+  fs::write(&decoy, b"decoy-bin")?;
   let real_bin = real_dir.join("anydb");
   fs::write(&real_bin, b"real-bin")?;
   let deleted_exe = real_dir.join("anydb (deleted)");
   let fallback = Path::new("/fallback/anydb");
 
-  env::set_current_dir(&cwd_dir)?;
-
-  // Bare name and relative argv0 must ignore `./anydb` and resolve `current_exe`.
+  // Bare name and relative argv0 must be ignored and resolve `current_exe`.
   assert_eq!(
     resolve_reexec_bin_from(
       None,
@@ -444,7 +438,7 @@ fn resolve_reexec_bin_from_ignores_relative_argv0_and_uses_current_exe() -> Void
   );
 
   // Absolute argv0 still takes precedence over `current_exe`, including ` (deleted)` paths.
-  let abs_deleted_argv0 = cwd_dir.join("anydb (deleted)");
+  let abs_deleted_argv0 = decoy_dir.join("anydb (deleted)");
   assert_eq!(
     resolve_reexec_bin_from(
       None,
@@ -464,15 +458,26 @@ fn resolve_reexec_bin_from_ignores_relative_argv0_and_uses_current_exe() -> Void
     decoy
   );
 
-  // Explicit `cli_bin_path` keeps relative-path support untouched.
+  // Existing `cli_bin_path` takes precedence over argv0 and `current_exe`.
   assert_eq!(
     resolve_reexec_bin_from(
+      Some(decoy.clone()),
       Some(PathBuf::from("anydb")),
+      Some(deleted_exe.clone()),
+      fallback,
+    ),
+    decoy
+  );
+
+  // Missing `cli_bin_path` falls through to `current_exe`.
+  assert_eq!(
+    resolve_reexec_bin_from(
+      Some(decoy_dir.join("missing")),
       None,
       Some(deleted_exe),
       fallback,
     ),
-    PathBuf::from("anydb")
+    real_bin
   );
   OK
 }

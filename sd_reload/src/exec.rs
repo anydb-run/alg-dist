@@ -40,7 +40,7 @@ pub fn usable_bin_path(path: PathBuf) -> Option<PathBuf> {
   }
 }
 
-/// Resolves target `reexec` executable (`cli_bin_path` -> `argv0` -> `current_exe` -> `fallback`).
+/// Resolves target `reexec` executable (`cli_bin_path` -> absolute `argv0` -> `current_exe` -> `fallback`).
 #[must_use]
 pub fn resolve_reexec_bin_from(
   cli_bin_path: Option<PathBuf>,
@@ -58,7 +58,7 @@ pub fn resolve_reexec_bin_from(
   }
 }
 
-/// Resolves target `reexec` executable from process `argv[0]` / `current_exe` with fallback.
+/// Resolves target `reexec` executable (`cli_bin_path`, absolute `argv[0]`, `current_exe`, then `fallback`).
 #[must_use]
 pub fn resolve_reexec_bin(cli_bin_path: Option<PathBuf>, fallback: &Path) -> PathBuf {
   let argv0 = env::args_os().next().map(PathBuf::from);
