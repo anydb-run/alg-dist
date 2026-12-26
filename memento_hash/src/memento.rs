@@ -74,7 +74,8 @@ pub fn bucket_in(key: &[u8], n_bin: u32) -> Result<u32> {
 }
 
 /// Exported replacement-chain entry for a single removed bucket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
+#[icode(default)]
 pub struct MementoEntry {
   /// Removed bucket index.
   pub bucket: u32,
@@ -85,7 +86,8 @@ pub struct MementoEntry {
 }
 
 /// Complete serializable snapshot of a [`MementoHash`] engine state.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
+#[icode(default)]
 pub struct MementoSnapshot {
   /// Capacity of the b-array including removed buckets.
   pub b_array_size: u32,

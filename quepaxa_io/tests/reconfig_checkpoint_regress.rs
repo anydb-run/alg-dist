@@ -173,6 +173,7 @@ fn rl4_03_record_req_advances_known_slot_preserving_fast_path_and_heals_after_st
         slot: Slot(slot_idx),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: 10,
           key: ValueKey {
@@ -476,6 +477,7 @@ fn r2l4_02_snapshot_voter_cfg_bounds_and_min_step_rejection() -> Void {
         slot: Slot(0),
         step: bad_step,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: LEADER_PRIORITY - 1,
           key: ValueKey {
@@ -500,6 +502,7 @@ fn r2l4_02_snapshot_voter_cfg_bounds_and_min_step_rejection() -> Void {
       slot: Slot(0),
       step: FIRST_STEP,
       cfg_epoch: 0,
+      req_incarnation: 1,
       proposal: Proposal {
         priority: 7,
         key: ValueKey {

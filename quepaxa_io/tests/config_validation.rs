@@ -384,6 +384,7 @@ fn cs1_01_uncommitted_config_prev_agg_allows_lagged_next_slot() -> Void {
         slot: Slot(0),
         step,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: prop,
       },
     }))?;
@@ -402,6 +403,7 @@ fn cs1_01_uncommitted_config_prev_agg_allows_lagged_next_slot() -> Void {
       slot: Slot(1),
       step: FIRST_STEP,
       cfg_epoch: 0,
+      req_incarnation: 1,
       proposal: Proposal {
         priority: LEADER_PRIORITY,
         key: ValueKey {

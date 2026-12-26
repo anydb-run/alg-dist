@@ -18,6 +18,8 @@ pub enum Msg {
     step: Step,
     /// Voter configuration epoch governing `slot`.
     cfg_epoch: u64,
+    /// Local proposer replica incarnation (`UR1_01`).
+    req_incarnation: u64,
     /// Proposed value with per-peer priority.
     proposal: Proposal,
   },
@@ -29,6 +31,8 @@ pub enum Msg {
     req_step: Step,
     /// Voter configuration epoch governing `slot`.
     cfg_epoch: u64,
+    /// Echoed proposer replica incarnation from `RecordReq` (`UR1_01`).
+    req_incarnation: u64,
     /// Recorder summary after applying the request.
     summary: Summary,
   },

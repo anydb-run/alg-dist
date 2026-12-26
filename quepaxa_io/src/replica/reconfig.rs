@@ -369,15 +369,36 @@ impl Replica {
     }
     let Some(reconf) = self.reconfig_state.clone() else {
       if self.has_pending_effective_config()
+        && self.pending_snap_through.is_none()
+        && self.committed_cfg.is_voter(self.self_id)
         && self.proposer_map.is_empty()
         && self.unpersisted_slots.is_empty()
-        && self.committed_cfg.preferred_leader() == Some(self.self_id)
       {
         let eff = self.latest_cfg().effective_slot;
-        self.drive_reconfig_padding(eff, out);
+        if self.committed_cfg.preferred_leader() == Some(self.self_id) {
+          self.pending_cfg_idle = None;
+          self.drive_reconfig_padding(eff, out);
+        } else {
+          let frontier = self.durable_next_commit_slot;
+          let threshold = self.retransmit_tick.saturating_mul(2);
+          let idle_ticks = match self.pending_cfg_idle {
+            Some((f, since)) if f == frontier => self.tick_now.saturating_sub(since),
+            _ => {
+              self.pending_cfg_idle = Some((frontier, self.tick_now));
+              0
+            }
+          };
+          if idle_ticks >= threshold {
+            self.pending_cfg_idle = None;
+            self.drive_reconfig_padding(eff, out);
+          }
+        }
+      } else {
+        self.pending_cfg_idle = None;
       }
       return;
     };
+    self.pending_cfg_idle = None;
     match reconf.stage {
       ReconfigStage::WaitingCatchup => {
         if !self.committed_cfg.is_voter(self.self_id)
@@ -444,7 +465,10 @@ impl Replica {
   }
 
   fn drive_reconfig_padding(&mut self, effective_slot: Slot, out: &mut Vec<Action>) {
-    if self.fenced || self.durable_next_commit_slot >= effective_slot.0 {
+    if self.fenced
+      || self.pending_snap_through.is_some()
+      || self.durable_next_commit_slot >= effective_slot.0
+    {
       return;
     }
     let start = self.next_open_slot().0;
@@ -467,7 +491,12 @@ impl Replica {
       if !self.config_at(slot).is_voter(self.self_id) {
         break;
       }
+      let Some(next_seq) = self.next_seq.checked_add(1) else {
+        out.extend(self.fence());
+        return;
+      };
       let seq = self.next_seq;
+      let role = self.proposer_role_for_slot(slot);
       let key = ValueKey {
         origin: self.self_id,
         incarnation: self.incarnation,
@@ -478,11 +507,11 @@ impl Replica {
         key,
         payload: noop_payload.clone(),
       };
-      let Ok(proposer) = self.create_slot_proposer(slot, ProposerRole::Follower, value) else {
+      let Ok(proposer) = self.create_slot_proposer(slot, role, value) else {
         out.extend(self.fence());
         return;
       };
-      self.next_seq = self.next_seq.saturating_add(1);
+      self.next_seq = next_seq;
       self.note_known_slot(slot);
       self.proposer_map.insert(slot, proposer);
       self.drive_proposer_local(slot, &mut buf);

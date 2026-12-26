@@ -129,6 +129,7 @@ fn cs1_02_retained_voter_clears_stale_proposers_and_epoch_tags_registers() -> Vo
       slot: eff,
       step: FIRST_STEP,
       cfg_epoch: 0,
+      req_incarnation: 1,
       proposal: Proposal {
         priority: LEADER_PRIORITY,
         key: ValueKey {
@@ -262,6 +263,7 @@ fn cs1_02_retained_voter_clears_stale_proposers_and_epoch_tags_registers() -> Vo
       slot: eff,
       step: FIRST_STEP,
       cfg_epoch: 1,
+      req_incarnation: 1,
       proposal: fin_prop.clone(),
     },
   }))?;
@@ -297,6 +299,7 @@ fn cs1_02_retained_voter_clears_stale_proposers_and_epoch_tags_registers() -> Vo
   let mut wal = vec![
     PersistRecord::Register {
       slot: eff,
+      cfg_epoch: 0,
       register: stale_reg,
     },
     PersistRecord::Decided {
@@ -337,6 +340,7 @@ fn cs1_02_retained_voter_clears_stale_proposers_and_epoch_tags_registers() -> Vo
       slot: eff,
       step: FIRST_STEP,
       cfg_epoch: 1,
+      req_incarnation: 1,
       proposal: fin_prop.clone(),
     },
   }))?;
@@ -492,6 +496,7 @@ fn cs1_06_uncompacted_log_range_scan_proposer_dedup_and_rng_diversity() -> Void 
         slot,
         step: FIRST_STEP + 4,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: LEADER_PRIORITY - 1,
           key: ValueKey {

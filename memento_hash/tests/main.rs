@@ -367,48 +367,163 @@ fn snapshot_validation_rejects_corrupt_states() {
     Error::InvalidReplacementChain(0)
   );
 
-  // Mismatched slot table length.
+  // Mismatched active slot list length (too short).
   let valid_eng = MementoHash::new(2).unwrap().snapshot();
   let bad_len = NodeRingSnapshot {
     engine: valid_eng.clone(),
-    slot_li: vec![Some(NodeId(1))],
+    slot_li: vec![NodeId(1)],
   };
   assert_eq!(
     NodeRing::from_snapshot(&bad_len).unwrap_err(),
     Error::InvalidSnapshotSlot(1)
   );
 
-  // Active slot mapped to None.
-  let active_none = NodeRingSnapshot {
+  // Too-long active slot list on a 2-slot active ring.
+  let too_long = NodeRingSnapshot {
     engine: valid_eng.clone(),
-    slot_li: vec![Some(NodeId(1)), None],
+    slot_li: vec![NodeId(1), NodeId(2), NodeId(3)],
   };
   assert_eq!(
-    NodeRing::from_snapshot(&active_none).unwrap_err(),
-    Error::InvalidSnapshotSlot(1)
+    NodeRing::from_snapshot(&too_long).unwrap_err(),
+    Error::InvalidSnapshotSlot(3)
   );
 
   // Duplicate active node.
   let dup_node = NodeRingSnapshot {
     engine: valid_eng,
-    slot_li: vec![Some(NodeId(1)), Some(NodeId(1))],
+    slot_li: vec![NodeId(1), NodeId(1)],
   };
   assert_eq!(
     NodeRing::from_snapshot(&dup_node).unwrap_err(),
     Error::DuplicateNode(NodeId(1))
   );
 
-  // Removed slot populated with Some(node).
+  // Removed bucket leaves only 2 active slots, so 3-node slot_li fails.
   let mut m = MementoHash::new(3).unwrap();
   m.remove_bucket(1).unwrap();
-  let rm_some = NodeRingSnapshot {
+  let rm_extra = NodeRingSnapshot {
     engine: m.snapshot(),
-    slot_li: vec![Some(NodeId(1)), Some(NodeId(2)), Some(NodeId(3))],
+    slot_li: vec![NodeId(1), NodeId(2), NodeId(3)],
   };
   assert_eq!(
-    NodeRing::from_snapshot(&rm_some).unwrap_err(),
-    Error::InvalidSnapshotSlot(1)
+    NodeRing::from_snapshot(&rm_extra).unwrap_err(),
+    Error::InvalidSnapshotSlot(3)
   );
+}
+
+#[test]
+fn df1_47_compact_snapshot_size_and_icode_default_compat() -> Void {
+  use icode::{Decode, Encode};
+
+  // 1. 10,000 active nodes with 0 removed buckets eliminates BoolEnc tag overhead (`compact <= legacy`),
+  //    and 5,000 alternating removed buckets saves the uncompressible 10,000-bit Option bitmap (>= 1000B).
+  let nodes: Vec<NodeId> = (1..=10_000_u64).map(NodeId).collect();
+  let mut ring = NodeRing::new(&nodes)?;
+  let compact_snap = ring.snapshot();
+  assert_eq!(compact_snap.slot_li.len(), 10_000);
+
+  #[derive(Encode, Decode)]
+  struct LegacyNodeRingSnapshot {
+    engine: MementoSnapshot,
+    slot_li: Vec<Option<NodeId>>,
+  }
+  let legacy_snap = LegacyNodeRingSnapshot {
+    engine: compact_snap.engine.clone(),
+    slot_li: compact_snap.slot_li.iter().copied().map(Some).collect(),
+  };
+  let compact_bytes = icode::encode(&compact_snap);
+  let legacy_bytes = icode::encode(&legacy_snap);
+  assert!(
+    compact_bytes.len() <= legacy_bytes.len(),
+    "expected compact <= legacy on 0-removed ring, got compact={} vs legacy={}",
+    compact_bytes.len(),
+    legacy_bytes.len()
+  );
+
+  // Remove 5,000 alternating nodes (even bucket indices): holes occupy 0 slots in snapshot.slot_li.
+  for id in (1..=9_999_u64).step_by(2) {
+    ring.remove_node(NodeId(id))?;
+  }
+  let churned_snap = ring.snapshot();
+  assert_eq!(churned_snap.slot_li.len(), 5_000);
+  let compact_churned = icode::encode(&churned_snap);
+  let legacy_churned = icode::encode(&LegacyNodeRingSnapshot {
+    engine: churned_snap.engine.clone(),
+    slot_li: ring.slot_table(),
+  });
+  assert!(
+    compact_churned.len() + 1_000 <= legacy_churned.len(),
+    "expected >= 1000B BoolEnc savings with 5000 alternating holes, got compact={} vs legacy={}",
+    compact_churned.len(),
+    legacy_churned.len()
+  );
+  let restored = NodeRing::from_snapshot(&churned_snap)?;
+  assert_eq!(restored.slot_table(), ring.slot_table());
+
+  // 2. Old reads new & new reads old across MementoEntry / MementoSnapshot / NodeRingSnapshot.
+  #[derive(Encode, Decode, Default)]
+  #[icode(default)]
+  struct MementoEntryVNext {
+    bucket: u32,
+    replacer: u32,
+    prev_removed: u32,
+    weight: u16,
+  }
+  #[derive(Encode, Decode, Default)]
+  #[icode(default)]
+  struct MementoSnapshotVNext {
+    b_array_size: u32,
+    last_removed: u32,
+    removed_li: Vec<MementoEntryVNext>,
+    epoch: u64,
+  }
+  #[derive(Encode, Decode, Default)]
+  #[icode(default)]
+  struct NodeRingSnapshotVNext {
+    engine: MementoSnapshotVNext,
+    slot_li: Vec<NodeId>,
+    generation: u64,
+  }
+
+  let future_ring = NodeRingSnapshotVNext {
+    engine: MementoSnapshotVNext {
+      b_array_size: 4,
+      last_removed: 1,
+      removed_li: vec![MementoEntryVNext {
+        bucket: 1,
+        replacer: 3,
+        prev_removed: 4,
+        weight: 77,
+      }],
+      epoch: 12,
+    },
+    slot_li: vec![NodeId(1), NodeId(2), NodeId(3)],
+    generation: 55,
+  };
+  let dec_ring: NodeRingSnapshot = icode::decode(&icode::encode(&future_ring))?;
+  assert_eq!(dec_ring.engine.b_array_size, 4);
+  assert_eq!(
+    dec_ring.engine.removed_li,
+    vec![MementoEntry {
+      bucket: 1,
+      replacer: 3,
+      prev_removed: 4,
+    }]
+  );
+  assert_eq!(dec_ring.slot_li, vec![NodeId(1), NodeId(2), NodeId(3)]);
+
+  #[derive(Encode, Decode)]
+  struct MementoSnapshotVPrev {
+    b_array_size: u32,
+    last_removed: u32,
+  }
+  let old_snap: MementoSnapshot = icode::decode(&icode::encode(&MementoSnapshotVPrev {
+    b_array_size: 8,
+    last_removed: 8,
+  }))?;
+  assert_eq!(old_snap.b_array_size, 8);
+  assert!(old_snap.removed_li.is_empty());
+  OK
 }
 
 #[test]

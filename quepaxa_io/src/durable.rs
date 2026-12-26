@@ -139,6 +139,8 @@ pub enum PersistRecord {
   Register {
     /// Target log slot.
     slot: Slot,
+    /// Voter configuration epoch governing `slot` when persisted (`UR1_02`).
+    cfg_epoch: u64,
     /// Recorder register snapshot.
     register: Register,
   },

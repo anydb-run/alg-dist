@@ -50,6 +50,10 @@ impl Replica {
       });
     }
     let seq = self.next_seq;
+    let next_seq = self
+      .next_seq
+      .checked_add(1)
+      .ok_or(ConsensusErr::InvalidConfig)?;
     let role = self.proposer_role_for_slot(slot);
     let key = ValueKey {
       origin: self.self_id,
@@ -63,7 +67,7 @@ impl Replica {
     };
     let proposer = self.create_slot_proposer(slot, role, value)?;
     self.note_known_slot(slot);
-    self.next_seq = self.next_seq.saturating_add(1);
+    self.next_seq = next_seq;
     self.proposer_map.insert(slot, proposer);
     if track_live {
       self.live_proposals.insert(key, Some(slot));
@@ -74,9 +78,7 @@ impl Replica {
         .dur_rec
         .push(PersistRecord::Incarnation(self.incarnation));
     }
-    buf.dur_rec.push(PersistRecord::Seq {
-      next_seq: self.next_seq,
-    });
+    buf.dur_rec.push(PersistRecord::Seq { next_seq });
     self.drive_proposer_local(slot, &mut buf);
     self.flush_step_buf(buf, out);
     Ok((slot, key))
@@ -100,7 +102,8 @@ impl Replica {
       return Err(ConsensusErr::InvalidConfig);
     }
     let slot = self.next_open_slot();
-    if self.has_uncommitted_config()
+    if self.pending_snap_through.is_some()
+      || self.has_uncommitted_config()
       || (self.has_pending_effective_config() && slot >= self.latest_cfg().effective_slot)
       || self.is_reconfig_draining()
     {
@@ -140,6 +143,7 @@ impl Replica {
       if changed {
         buf.dur_rec.push(PersistRecord::Register {
           slot,
+          cfg_epoch: prop_epoch,
           register: entry.register.clone(),
         });
       }
@@ -179,6 +183,7 @@ impl Replica {
   ) {
     let step = proposer.step();
     let cfg_epoch = proposer.cfg_epoch();
+    let req_incarnation = self.incarnation;
     for (peer, prop) in proposer.pending_req() {
       if peer == self.self_id {
         continue;
@@ -190,6 +195,7 @@ impl Replica {
           slot,
           step,
           cfg_epoch,
+          req_incarnation,
           proposal: prop,
         },
       });
@@ -261,7 +267,6 @@ impl Replica {
     self.register_map.remove(&slot);
     self.pending_gap_slots.remove(&slot);
     self.note_known_slot(slot);
-    self.note_origin_key(proposal.key);
     self.decided_map.insert(slot, proposal.clone());
     buf.dur_rec.push(PersistRecord::Decided {
       slot,
@@ -353,12 +358,24 @@ impl Replica {
         slot,
         step,
         cfg_epoch,
+        req_incarnation,
         proposal,
-      } => self.on_record_req(env.from, slot, step, cfg_epoch, proposal, out),
+      } => self.on_record_req(
+        RecordReqIn {
+          from: env.from,
+          slot,
+          step,
+          req_cfg_epoch: cfg_epoch,
+          req_incarnation,
+          proposal,
+        },
+        out,
+      ),
       Msg::RecordReply {
         slot,
         req_step,
         cfg_epoch,
+        req_incarnation,
         summary,
       } => {
         let reply = Reply {
@@ -367,7 +384,7 @@ impl Replica {
           first: summary.first,
           prev_agg: summary.prev_agg,
         };
-        self.on_record_reply(env.from, slot, cfg_epoch, reply, out);
+        self.on_record_reply(env.from, slot, (cfg_epoch, req_incarnation), reply, out);
       }
       Msg::Decided { slot, proposal } => {
         if (!self.config_at(slot).is_voter(env.from) && !self.committed_cfg.is_voter(env.from))
@@ -428,16 +445,27 @@ impl Replica {
       .and_modify(|cur| *cur = (*cur).max(slot))
       .or_insert(slot);
   }
+}
 
-  fn on_record_req(
-    &mut self,
-    from: NodeId,
-    slot: Slot,
-    step: Step,
-    req_cfg_epoch: u64,
-    proposal: Proposal,
-    out: &mut Vec<Action>,
-  ) {
+struct RecordReqIn {
+  from: NodeId,
+  slot: Slot,
+  step: Step,
+  req_cfg_epoch: u64,
+  req_incarnation: u64,
+  proposal: Proposal,
+}
+
+impl Replica {
+  fn on_record_req(&mut self, req: RecordReqIn, out: &mut Vec<Action>) {
+    let RecordReqIn {
+      from,
+      slot,
+      step,
+      req_cfg_epoch,
+      req_incarnation,
+      proposal,
+    } = req;
     let slot_cfg = self.config_at(slot);
     if !slot_cfg.is_voter(from) {
       return;
@@ -559,12 +587,14 @@ impl Replica {
         slot,
         req_step: step,
         cfg_epoch: req_cfg_epoch,
+        req_incarnation,
         summary,
       },
     };
     if changed {
       let record = PersistRecord::Register {
         slot,
+        cfg_epoch: req_cfg_epoch,
         register: entry.register.clone(),
       };
       self.emit_persist(
@@ -591,12 +621,16 @@ impl Replica {
     &mut self,
     from: NodeId,
     slot: Slot,
-    req_cfg_epoch: u64,
+    req_meta: (u64, u64),
     reply: Reply,
     out: &mut Vec<Action>,
   ) {
+    let (req_cfg_epoch, req_incarnation) = req_meta;
     let slot_cfg = self.config_at(slot);
     if !slot_cfg.is_voter(from) || req_cfg_epoch != slot_cfg.cfg_epoch {
+      return;
+    }
+    if req_incarnation != self.incarnation {
       return;
     }
     let Some(proposer) = self.proposer_map.get_mut(&slot) else {
@@ -606,7 +640,7 @@ impl Replica {
       return;
     }
     let cur_step = proposer.step();
-    if reply.req_step != cur_step || reply.step < cur_step {
+    if reply.req_step != cur_step || reply.step < cur_step || reply.step > MAX_STEP {
       return;
     }
     let progress = proposer.on_reply(from, reply, &mut self.rng);

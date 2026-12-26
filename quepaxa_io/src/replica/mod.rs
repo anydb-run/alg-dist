@@ -39,6 +39,7 @@ pub struct Replica {
   peer_committed: HashMap<NodeId, Slot>,
   peer_seen: HashSet<NodeId>,
   reconfig_state: Option<PendingReconfig>,
+  pending_cfg_idle: Option<(u64, u64)>,
   retransmit_tick: u64,
   heartbeat_tick: u64,
   max_payload_byte: usize,
@@ -57,7 +58,6 @@ pub struct Replica {
   snap_through: Option<Slot>,
   pending_snap_through: Option<Slot>,
   snap_watermarks: BTreeMap<NodeId, (u64, u64)>,
-  origin_watermarks: BTreeMap<NodeId, (u64, u64)>,
   register_map: HashMap<Slot, RegisterEntry>,
   proposer_map: HashMap<Slot, SlotProposer>,
   decided_map: BTreeMap<Slot, Proposal>,
@@ -117,6 +117,7 @@ impl Replica {
       peer_committed: HashMap::new(),
       peer_seen: HashSet::new(),
       reconfig_state: None,
+      pending_cfg_idle: None,
       retransmit_tick: cfg.retransmit_tick,
       heartbeat_tick: cfg.heartbeat_tick,
       max_payload_byte: cfg.max_payload_byte,
@@ -135,7 +136,6 @@ impl Replica {
       snap_through: None,
       pending_snap_through: None,
       snap_watermarks: BTreeMap::new(),
-      origin_watermarks: BTreeMap::new(),
       register_map: HashMap::new(),
       proposer_map: HashMap::new(),
       decided_map: BTreeMap::new(),
@@ -260,6 +260,7 @@ impl Replica {
     }
     self.fenced = true;
     self.reconfig_state = None;
+    self.pending_cfg_idle = None;
     self.pending_persist.clear();
     self.unpersisted_slots.clear();
     self.pending_gap_slots.clear();
@@ -402,7 +403,7 @@ impl Replica {
       Input::Msg(env) => self.on_env(env, &mut out),
       Input::Tick => self.on_tick_inner(true, &mut out),
       Input::Propose { payload } => {
-        let _ = self.on_propose(payload, &mut out)?;
+        self.on_propose(payload, &mut out)?;
       }
       Input::InstallSnapshot(snap) => self.on_install_snapshot(snap, &mut out)?,
       Input::Persisted(id) => self.on_persisted_inner(id, |_| true, &mut out),
@@ -511,16 +512,11 @@ impl Replica {
   }
 
   #[inline]
-  pub(super) fn note_origin_key(&mut self, key: ValueKey) {
-    merge_origin_watermark(&mut self.origin_watermarks, key);
-  }
-
-  #[inline]
   pub(super) fn is_stale_incarnation_key(&self, key: ValueKey) -> bool {
-    let Some(&(snap_inc, snap_seq)) = self.snap_watermarks.get(&key.origin) else {
-      return false;
-    };
-    key.incarnation < snap_inc || (key.incarnation == snap_inc && key.seq <= snap_seq)
+    self
+      .snap_watermarks
+      .get(&key.origin)
+      .is_some_and(|&(snap_inc, _)| key.incarnation < snap_inc)
   }
 
   pub(super) fn merge_snap_watermarks(&mut self, entries: &[(NodeId, u64, u64)]) {
@@ -531,7 +527,6 @@ impl Replica {
         seq,
       };
       merge_origin_watermark(&mut self.snap_watermarks, key);
-      merge_origin_watermark(&mut self.origin_watermarks, key);
     }
   }
 

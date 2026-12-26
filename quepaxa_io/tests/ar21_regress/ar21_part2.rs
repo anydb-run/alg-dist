@@ -83,6 +83,7 @@ fn ar21_01_joint_at_slot0_with_uncommitted_slot1_converges_via_cfg_lag() -> Void
         slot: Slot(1),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: LEADER_PRIORITY,
           key: ValueKey {
@@ -162,6 +163,7 @@ fn ar21_02_stale_record_reply_ignored_without_aborting_proposer_or_reject() -> V
         slot: Slot(0),
         req_step: s,
         cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: s,
           first: Some(first),
@@ -195,6 +197,7 @@ fn ar21_02_stale_record_reply_ignored_without_aborting_proposer_or_reject() -> V
       slot: Slot(0),
       req_step: FIRST_STEP,
       cfg_epoch: 0,
+      req_incarnation: 1,
       summary: Summary {
         step: FIRST_STEP,
         first: Some(joint_prop),
@@ -222,6 +225,7 @@ fn ar21_02_stale_record_reply_ignored_without_aborting_proposer_or_reject() -> V
         slot: Slot(0),
         req_step: s,
         cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: s,
           first: Some(alt_low.clone()),
@@ -280,6 +284,26 @@ fn ar21_03_ctrl_frame_validation_and_const_noop() -> Void {
   dup_members.extend_from_slice(&dup_crc.to_le_bytes());
   assert!(!ConfigCmd::is_config_payload(&dup_members));
   assert!(!ConfigCmd::is_reserved_payload(&dup_members));
+  assert_eq!(ConfigCmd::decode(&dup_members), None);
+
+  let mut unsorted_members = b"\0QPXCFG1\x02".to_vec();
+  unsorted_members.extend_from_slice(&2_u64.to_le_bytes());
+  unsorted_members.extend_from_slice(&2_u16.to_le_bytes());
+  unsorted_members.extend_from_slice(&c.0.to_le_bytes());
+  unsorted_members.extend_from_slice(&a.0.to_le_bytes());
+  let unsorted_crc = quepaxa_io::crc32(&unsorted_members);
+  unsorted_members.extend_from_slice(&unsorted_crc.to_le_bytes());
+  assert!(!ConfigCmd::is_config_payload(&unsorted_members));
+  assert!(!ConfigCmd::is_reserved_payload(&unsorted_members));
+  assert_eq!(ConfigCmd::decode(&unsorted_members), None);
+
+  let mut zero_members = b"\0QPXCFG1\x02".to_vec();
+  zero_members.extend_from_slice(&2_u64.to_le_bytes());
+  zero_members.extend_from_slice(&0_u16.to_le_bytes());
+  let zero_crc = quepaxa_io::crc32(&zero_members);
+  zero_members.extend_from_slice(&zero_crc.to_le_bytes());
+  assert!(!ConfigCmd::is_config_payload(&zero_members));
+  assert_eq!(ConfigCmd::decode(&zero_members), None);
 
   let mut trailing = finalize;
   trailing.truncate(trailing.len() - 4);
@@ -288,6 +312,8 @@ fn ar21_03_ctrl_frame_validation_and_const_noop() -> Void {
   trailing.extend_from_slice(&trailing_crc.to_le_bytes());
   assert!(!ConfigCmd::is_config_payload(&trailing));
   assert!(!ConfigCmd::is_reserved_payload(&trailing));
+  assert_eq!(ConfigCmd::decode(&trailing), None);
+  assert_eq!(ConfigCmd::decode(&noop), None);
 
   let mut tampered = noop;
   tampered[0] ^= 0x01;

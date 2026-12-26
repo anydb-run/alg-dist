@@ -1,8 +1,8 @@
 //! Crash recovery and checkpoint export for [`Replica`].
 
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::cmp::Ordering;
 
-use super::types::{CFG_LAG, RegisterEntry};
+use super::types::RegisterEntry;
 use crate::{
   config::{ConfigCmd, VoterConfig},
   durable::{PersistRecord, Snapshot},
@@ -10,19 +10,6 @@ use crate::{
   proposal::Slot,
   replica::{ConsensusCfg, Replica},
 };
-
-fn is_valid_snap_cfg(vc: &VoterConfig, through: Slot) -> bool {
-  vc.effective_slot <= Slot(through.0.saturating_add(1))
-}
-
-fn is_valid_pending_snap_cfg(pc: &VoterConfig, base: Option<&VoterConfig>, through: Slot) -> bool {
-  let Some(vc) = base else {
-    return false;
-  };
-  pc.cfg_epoch == vc.cfg_epoch.saturating_add(1)
-    && pc.effective_slot > Slot(through.0.saturating_add(1))
-    && pc.effective_slot <= Slot(through.0.saturating_add(CFG_LAG))
-}
 
 impl Replica {
   /// Reconstructs a voting replica from `records` with explicit genesis `cfg` and `tick_now` clock.
@@ -53,10 +40,8 @@ impl Replica {
     let mut meta_snap_through: Option<Option<Slot>> = None;
     let mut meta_voter_cfg: Option<VoterConfig> = None;
     let mut snap_cfg_seen: Option<(Slot, Option<VoterConfig>, Option<VoterConfig>)> = None;
-    let mut reg_idx_map: BTreeMap<Slot, usize> = BTreeMap::new();
-    let mut decided_idx_map: BTreeMap<Slot, usize> = BTreeMap::new();
 
-    for (idx, rec) in records.iter().enumerate() {
+    for rec in records {
       match rec {
         PersistRecord::Incarnation(inc) => {
           max_seen_inc = max_seen_inc.max(*inc);
@@ -117,10 +102,12 @@ impl Replica {
           self.next_commit_slot = self.next_commit_slot.max(through.0.saturating_add(1));
           self.note_known_slot(through);
           self.prune_through(through, false, &mut Vec::new());
-          reg_idx_map.retain(|&s, _| s > through);
-          decided_idx_map.retain(|&s, _| s > through);
         }
-        PersistRecord::Register { slot, register } => {
+        PersistRecord::Register {
+          slot,
+          cfg_epoch,
+          register,
+        } => {
           for p in [&register.first, &register.agg, &register.prev_agg]
             .into_iter()
             .flatten()
@@ -133,25 +120,21 @@ impl Replica {
             self.register_map.insert(
               *slot,
               RegisterEntry {
-                cfg_epoch: 0,
+                cfg_epoch: *cfg_epoch,
                 register: register.clone(),
               },
             );
-            reg_idx_map.insert(*slot, idx);
             self.note_known_slot(*slot);
           }
         }
         PersistRecord::Decided { slot, proposal } => {
-          self.note_origin_key(proposal.key);
           if proposal.key.origin == self.self_id {
             max_seen_inc = max_seen_inc.max(proposal.key.incarnation);
             self.next_seq = self.next_seq.max(proposal.key.seq.saturating_add(1));
           }
           if self.snap_through.is_none_or(|s| *slot > s) {
             self.register_map.remove(slot);
-            reg_idx_map.remove(slot);
             self.decided_map.insert(*slot, proposal.clone());
-            decided_idx_map.insert(*slot, idx);
             self.note_known_slot(*slot);
           }
         }
@@ -189,28 +172,29 @@ impl Replica {
     // Install snapshot baseline configuration first so intermediate ConfigCmd entries
     // above snap_through reconstruct the full cfg_history in strictly ascending order.
     if let Some((through, snap_cfg, pending_cfg)) = snap_cfg_seen {
+      Self::validate_snapshot_cfgs(snap_cfg.as_ref(), pending_cfg.as_ref(), through, None)?;
       if let Some(svc) = &snap_cfg {
-        if !is_valid_snap_cfg(svc, through) {
+        let Some(next_slot) = through.0.checked_add(1).map(Slot) else {
           return Err(ConsensusErr::CorruptSnapshot);
-        }
+        };
         if let Some(mvc) = &meta_voter_cfg
-          && is_valid_snap_cfg(mvc, through)
+          && mvc.effective_slot <= next_slot
           && mvc.cfg_epoch > svc.cfg_epoch
         {
           return Err(ConsensusErr::CorruptSnapshot);
         }
         self.schedule_committed_cfg(svc.clone());
       } else if let Some(mvc) = &meta_voter_cfg {
-        if is_valid_snap_cfg(mvc, through) {
+        let Some(next_slot) = through.0.checked_add(1).map(Slot) else {
+          return Err(ConsensusErr::CorruptSnapshot);
+        };
+        if mvc.effective_slot <= next_slot {
           self.schedule_committed_cfg(mvc.clone());
         } else if mvc.cfg_epoch > 0 {
           return Err(ConsensusErr::CorruptSnapshot);
         }
       }
       if let Some(pc) = pending_cfg {
-        if !is_valid_pending_snap_cfg(&pc, snap_cfg.as_ref(), through) {
-          return Err(ConsensusErr::CorruptSnapshot);
-        }
         self.schedule_committed_cfg(pc);
       }
     }
@@ -223,21 +207,14 @@ impl Replica {
         (cmd.cfg_epoch() > self.latest_cfg().cfg_epoch).then_some((slot, cmd))
       })
       .collect();
-    let mut installed_epochs: Vec<(Slot, usize, u64)> =
-      Vec::with_capacity(committed_cfg_entries.len());
     for (slot, cmd) in committed_cfg_entries {
       if !self.validate_incoming_config_cmd(slot, &cmd) {
         return Err(ConsensusErr::MemberMismatch);
       }
-      if let Some(next_cfg) = self.apply_committed_config_cmd(slot, cmd)? {
-        let Some(&cmd_idx) = decided_idx_map.get(&slot) else {
-          return Err(ConsensusErr::InvalidConfig);
-        };
-        installed_epochs.push((next_cfg.effective_slot, cmd_idx, next_cfg.cfg_epoch));
-      }
+      self.apply_committed_config_cmd(slot, cmd)?;
     }
 
-    let _ = self.activate_effective_cfgs();
+    self.activate_effective_cfgs();
 
     if let Some(mvc) = &meta_voter_cfg {
       match mvc.cfg_epoch.cmp(&self.committed_cfg.cfg_epoch) {
@@ -266,35 +243,16 @@ impl Replica {
       }
     }
 
-    // Drop any WAL Register written before an epoch advance took effect on slots >= effective_slot,
-    // and bind surviving registers to their governing configuration epoch.
-    let mut stale_slots: Vec<Slot> = Vec::new();
-    for &reg_slot in self.register_map.keys() {
-      let Some(&reg_idx) = reg_idx_map.get(&reg_slot) else {
-        return Err(ConsensusErr::InvalidConfig);
-      };
-      let is_stale = installed_epochs.iter().any(|&(eff_slot, cmd_idx, cmd_ep)| {
-        reg_slot >= eff_slot
-          && reg_idx < cmd_idx
-          && meta_voter_cfg.as_ref().is_none_or(|m| m.cfg_epoch < cmd_ep)
-      });
-      if is_stale {
-        stale_slots.push(reg_slot);
-      }
-    }
+    // Drop any register whose persisted cfg_epoch does not match the governing config_at(slot).
+    let stale_slots: Vec<Slot> = self
+      .register_map
+      .iter()
+      .filter_map(|(&slot, entry)| {
+        (entry.cfg_epoch != self.config_at(slot).cfg_epoch).then_some(slot)
+      })
+      .collect();
     for s in stale_slots {
       self.register_map.remove(&s);
-    }
-    let reg_epochs: Vec<(Slot, u64)> = self
-      .register_map
-      .keys()
-      .copied()
-      .map(|s| (s, self.config_at(s).cfg_epoch))
-      .collect();
-    for (s, ep) in reg_epochs {
-      if let Some(entry) = self.register_map.get_mut(&s) {
-        entry.cfg_epoch = ep;
-      }
     }
 
     self.incarnation = max_seen_inc
@@ -350,6 +308,7 @@ impl Replica {
       if let Some(entry) = self.register_map.get(&slot) {
         records.push(PersistRecord::Register {
           slot,
+          cfg_epoch: entry.cfg_epoch,
           register: entry.register.clone(),
         });
       }

@@ -344,6 +344,9 @@ impl SlotProposer {
     }
     match reply.step.cmp(&self.step) {
       Ordering::Greater => {
+        if reply.step > MAX_STEP {
+          return Progress::Waiting;
+        }
         let Some(first) = reply.first else {
           return Progress::Waiting;
         };

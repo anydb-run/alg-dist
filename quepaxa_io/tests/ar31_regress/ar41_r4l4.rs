@@ -131,6 +131,7 @@ fn ar41_01_active_noop_at_effective_slot_survives_repeated_high_slot_msgs() {
           slot: Slot(eff),
           req_step: FIRST_STEP,
           cfg_epoch: 1,
+          req_incarnation: 1,
           summary: Summary {
             step: FIRST_STEP,
             first: Some(fin_prop.clone()),
@@ -201,6 +202,7 @@ fn ar41_01_active_noop_at_effective_slot_survives_repeated_high_slot_msgs() {
             slot: Slot(eff),
             req_step,
             cfg_epoch: 1,
+            req_incarnation: 1,
             summary: Summary {
               step: req_step,
               first: Some(fin_prop.clone()),
@@ -348,7 +350,7 @@ fn plan_a_gap_proposer_adopts_joint_and_converges_cleanly() {
     }
     .encode(),
   };
-  // Plan A: A's RecordReq(1, Joint(H)) is accepted under epoch 0 without HigherSlotReject or gap NOOP override.
+  // Plan A: A's RecordReq(1, Joint(H)) is accepted under epoch 0 without suppression or gap NOOP override.
   let req1 = rep_c
     .step(Input::Msg(Envelope {
       from: a,
@@ -357,6 +359,7 @@ fn plan_a_gap_proposer_adopts_joint_and_converges_cleanly() {
         slot: Slot(1),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: joint_h.clone(),
       },
     }))
@@ -389,6 +392,7 @@ fn plan_a_gap_proposer_adopts_joint_and_converges_cleanly() {
           slot: Slot(1),
           req_step: FIRST_STEP,
           cfg_epoch: 0,
+          req_incarnation: 1,
           summary: Summary {
             step: FIRST_STEP,
             first: Some(joint_h.clone()),
@@ -409,6 +413,7 @@ fn plan_a_gap_proposer_adopts_joint_and_converges_cleanly() {
         slot: Slot(1),
         req_step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: FIRST_STEP,
           first: Some(Proposal {
@@ -486,6 +491,7 @@ fn plan_a_normal_proposer_adopts_joint_reply_under_cfg_lag() {
         slot: Slot(3),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: 50,
           key: ValueKey {
@@ -531,6 +537,7 @@ fn plan_a_normal_proposer_adopts_joint_reply_under_cfg_lag() {
           slot: Slot(1),
           req_step: FIRST_STEP,
           cfg_epoch: 0,
+          req_incarnation: 1,
           summary: Summary {
             step: FIRST_STEP,
             first: Some(first),
@@ -660,6 +667,7 @@ fn plan_a_higher_step_config_req_accepted_when_higher_slot_exists() {
         slot: Slot(0),
         step: 5,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: joint_s5,
       },
     }))

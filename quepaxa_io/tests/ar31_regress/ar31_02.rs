@@ -67,6 +67,7 @@ fn ar31_02_step8_non_cfg_proposer_accepts_same_step_joint_reply_without_hint() {
           slot: Slot(0),
           req_step: s,
           cfg_epoch: 0,
+          req_incarnation: 1,
           summary: Summary {
             step: s,
             first: Some(first),
@@ -78,9 +79,9 @@ fn ar31_02_step8_non_cfg_proposer_accepts_same_step_joint_reply_without_hint() {
     let _ = ack_all(&mut rep, acts, &mut disk);
   }
 
-  // Proposer is now at step = 8 with has_slot_above(Slot(0)) == true.
+  // Proposer is now at step = 8 with higher slots decided.
   // Deliver same-step RecordReply(req_step=8, step=8, first=Joint): must advance normally without
-  // emitting CatchUpReply or HigherSlotReject.
+  // amplifying CatchUpReply.
   let joint = Proposal {
     priority: LEADER_PRIORITY,
     key: ValueKey {
@@ -103,6 +104,7 @@ fn ar31_02_step8_non_cfg_proposer_accepts_same_step_joint_reply_without_hint() {
         slot: Slot(0),
         req_step: 8,
         cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: 8,
           first: Some(joint.clone()),
@@ -135,6 +137,7 @@ fn ar31_02_step8_non_cfg_proposer_accepts_same_step_joint_reply_without_hint() {
           slot: Slot(0),
           req_step: s,
           cfg_epoch: 0,
+          req_incarnation: 1,
           summary: Summary {
             step: s,
             first: Some(joint_low.clone()),
@@ -169,6 +172,7 @@ fn ar31_02_step8_strictly_selects_highest_priority_regardless_of_noop() {
         slot: Slot(0),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: 100,
           key: ValueKey {
@@ -242,6 +246,7 @@ fn ar31_02_step8_strictly_selects_highest_priority_regardless_of_noop() {
             slot: Slot(0),
             req_step: s,
             cfg_epoch: 0,
+            req_incarnation: 1,
             summary: Summary {
               step: s,
               first: Some(first_p.clone()),
@@ -287,6 +292,7 @@ fn ar31_02_step8_strictly_selects_highest_priority_regardless_of_noop() {
         slot: Slot(0),
         req_step: 8,
         cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: 8,
           first: Some(noop_hi),
@@ -305,6 +311,7 @@ fn ar31_02_step8_strictly_selects_highest_priority_regardless_of_noop() {
         slot: Slot(0),
         req_step: 8,
         cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: 8,
           first: Some(joint_lo),
@@ -351,6 +358,7 @@ fn ar61_01_gap_proposer_adopts_highest_priority_joint_without_suppression() {
         slot: Slot(0),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: 10,
           key: ValueKey {
@@ -384,6 +392,7 @@ fn ar61_01_gap_proposer_adopts_highest_priority_joint_without_suppression() {
         slot: Slot(0),
         req_step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: FIRST_STEP,
           first: Some(Proposal {
@@ -422,6 +431,7 @@ fn ar61_01_gap_proposer_adopts_highest_priority_joint_without_suppression() {
         slot: Slot(0),
         req_step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: FIRST_STEP,
           first: Some(joint_900),
@@ -462,6 +472,7 @@ fn ar61_01_gap_proposer_adopts_highest_priority_joint_without_suppression() {
         slot: Slot(0),
         req_step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: FIRST_STEP,
           first: Some(Proposal {
@@ -510,6 +521,7 @@ fn ar61_01_gap_proposer_adopts_highest_priority_joint_without_suppression() {
             slot: Slot(0),
             req_step: s,
             cfg_epoch: 0,
+            req_incarnation: 1,
             summary: Summary {
               step: s,
               first: Some(joint_working.clone()),

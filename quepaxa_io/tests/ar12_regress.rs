@@ -203,6 +203,7 @@ fn ar12_03_stale_record_reply_without_proposer_causes_zero_amplification() -> Vo
       slot: Slot(0),
       req_step: FIRST_STEP,
       cfg_epoch: 0,
+      req_incarnation: 1,
       summary: Summary {
         step: FIRST_STEP,
         first: Some(joint_prop),
@@ -351,7 +352,7 @@ fn ar12_03_five_node_unpersisted_joint_and_catchup_no_mem_disk_divergence() -> V
   assert!(
     mem_ckpt.iter().any(|rec| matches!(
       rec,
-      PersistRecord::Register { slot: Slot(3), register } if register.contains_config()
+      PersistRecord::Register { slot: Slot(3), register, .. } if register.contains_config()
     )),
     "memory Register(3) must not diverge from persisted Joint register"
   );
@@ -417,6 +418,7 @@ fn ar12_02_three_node_uncommitted_higher_slot_breaks_deadlock_and_completes_reco
         slot: Slot(6),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: s6_prop,
       },
     }))?;
@@ -456,7 +458,7 @@ fn ar12_02_three_node_uncommitted_higher_slot_breaks_deadlock_and_completes_reco
       Action::Persist { then, .. }
         if then.iter().any(|env| matches!(env.msg, Msg::RecordReply { slot: Slot(5), .. }))
     )),
-    "Plan A: B must accept RecordReq(5, Joint) under epoch 0 without HigherSlotReject: {b_reply_acts:?}"
+    "Plan A: B must accept RecordReq(5, Joint) under epoch 0 without config suppression: {b_reply_acts:?}"
   );
   sim.apply_act(b, b_reply_acts);
   let _ = sim
@@ -495,6 +497,7 @@ fn ar12_02_three_node_uncommitted_higher_slot_breaks_deadlock_and_completes_reco
         slot: Slot(1),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: 33,
           key: ValueKey {
@@ -572,6 +575,7 @@ fn ar12_02_five_node_uncommitted_higher_slot_breaks_deadlock_and_completes_recon
           slot: Slot(6),
           step: FIRST_STEP,
           cfg_epoch: 0,
+          req_incarnation: 1,
           proposal: s6_prop.clone(),
         },
       }))?;
@@ -637,10 +641,10 @@ fn ar12_04_recover_rejects_contradictory_meta_voter_cfg() -> Void {
 }
 
 #[test]
-fn ar12_04_gap_scan_stops_at_uncommitted_config() -> Void {
+fn ar12_04_gap_scan_skips_unpersisted_config_and_fills_higher_slots() -> Void {
   let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
 
-  // drive_stalled_gaps stops at uncommitted config slot without probing higher blocked slots.
+  // drive_stalled_gaps skips unpersisted config slot and fills higher empty slots under Plan A.
   let mut rep = Replica::new(cfg_for(a, &[a, b, c]))?;
   let joint_req = Envelope {
     from: b,
@@ -649,6 +653,7 @@ fn ar12_04_gap_scan_stops_at_uncommitted_config() -> Void {
       slot: Slot(0),
       step: FIRST_STEP,
       cfg_epoch: 0,
+      req_incarnation: 1,
       proposal: Proposal {
         priority: LEADER_PRIORITY,
         key: ValueKey {

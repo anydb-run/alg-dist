@@ -9,13 +9,14 @@ use crate::{
   types::{NodeId, ShardId},
 };
 
-/// Complete serializable snapshot of a [`NodeRing`] including explicit slot assignments.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+/// Complete serializable snapshot of a [`NodeRing`] including active slot assignments.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
+#[icode(default)]
 pub struct NodeRingSnapshot {
   /// Underlying MementoHash capacity and LIFO replacement chain.
   pub engine: MementoSnapshot,
-  /// Slot table indexed by bucket id; `None` marks a removed slot.
-  pub slot_li: Vec<Option<NodeId>>,
+  /// Active node identifiers ordered by ascending active bucket index.
+  pub slot_li: Vec<NodeId>,
 }
 
 /// Consistent hashing ring mapping keys and shards onto arbitrary [`NodeId`] values.
@@ -148,11 +149,19 @@ impl NodeRing {
     slot_li
   }
 
-  /// Exports the exact slot table and replacement chain for lossless snapshot transfer.
+  /// Exports active slot assignments and replacement chain without redundant option tags.
   pub fn snapshot(&self) -> NodeRingSnapshot {
+    let cap = self.engine.capacity_len() as usize;
+    let active_len = self.engine.active_len() as usize;
+    let mut slot_li = Vec::with_capacity(active_len);
+    for idx in 0..cap {
+      if self.engine.is_active(idx as u32) {
+        slot_li.push(self.slot_to_node[idx]);
+      }
+    }
     NodeRingSnapshot {
       engine: self.engine.snapshot(),
-      slot_li: self.slot_table(),
+      slot_li,
     }
   }
 
@@ -160,16 +169,21 @@ impl NodeRing {
   pub fn from_snapshot(snap: &NodeRingSnapshot) -> Result<Self> {
     let engine = MementoHash::from_snapshot(&snap.engine)?;
     let cap = engine.capacity_len() as usize;
-    if snap.slot_li.len() != cap {
-      let len_u32 = u32::try_from(snap.slot_li.len()).unwrap_or(u32::MAX);
-      return Err(Error::InvalidSnapshotSlot(len_u32));
+    let active_len = engine.active_len() as usize;
+    if snap.slot_li.len() != active_len {
+      let bad_slot = match u32::try_from(snap.slot_li.len()) {
+        Ok(n) => n,
+        Err(_) => engine.capacity_len(),
+      };
+      return Err(Error::InvalidSnapshotSlot(bad_slot));
     }
     let mut slot_to_node = Vec::with_capacity(cap);
-    let mut node_to_slot = HashMap::with_capacity(engine.active_len() as usize);
-    for (idx, slot_opt) in snap.slot_li.iter().enumerate() {
+    let mut node_to_slot = HashMap::with_capacity(active_len);
+    let mut active_iter = snap.slot_li.iter().copied();
+    for idx in 0..cap {
       let slot = idx as u32;
       if engine.is_active(slot) {
-        let Some(node) = *slot_opt else {
+        let Some(node) = active_iter.next() else {
           return Err(Error::InvalidSnapshotSlot(slot));
         };
         if node_to_slot.insert(node, slot).is_some() {
@@ -177,9 +191,6 @@ impl NodeRing {
         }
         slot_to_node.push(node);
       } else {
-        if slot_opt.is_some() {
-          return Err(Error::InvalidSnapshotSlot(slot));
-        }
         slot_to_node.push(NodeId::default());
       }
     }

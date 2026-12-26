@@ -128,6 +128,7 @@ fn bench_step_record_req(
         slot: Slot(slot_idx),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: LEADER_PRIORITY,
           key: ValueKey {

@@ -5,7 +5,7 @@ use super::{
   types::{Action, CFG_LAG, PersistEffect, StepBuf},
 };
 use crate::{
-  config::ConfigCmd,
+  config::{ConfigCmd, VoterConfig, VoterPhase},
   durable::{PersistId, PersistMode, Snapshot},
   error::{ConsensusErr, ConsensusResult},
   proposal::Slot,
@@ -111,7 +111,6 @@ impl Replica {
               .collect();
             for key in keys {
               merge_origin_watermark(&mut self.snap_watermarks, key);
-              merge_origin_watermark(&mut self.origin_watermarks, key);
             }
             self.snap_through = Some(through);
             self.prune_through(through, false, out);
@@ -128,10 +127,15 @@ impl Replica {
             .find(|(origin, ..)| *origin == self.self_id)
             .map_or(0, |(_, inc, _)| *inc);
           if snap_self_inc >= self.incarnation {
-            self.incarnation = snap_self_inc.saturating_add(1);
+            let Some(next_inc) = snap_self_inc.checked_add(1) else {
+              out.extend(self.fence());
+              return;
+            };
+            self.incarnation = next_inc;
             self.next_seq = 1;
             self.incarnation_persisted = true;
           }
+          let mut installed_pending_cfg = None;
           if let Some(vc) = &snap.voter_cfg {
             if vc.validate().is_err() {
               out.extend(self.fence());
@@ -148,6 +152,7 @@ impl Replica {
             }
             if pc.cfg_epoch > self.latest_cfg().cfg_epoch {
               self.schedule_committed_cfg(pc.clone());
+              installed_pending_cfg = Some(pc.clone());
             }
           }
           let through = snap.through_slot;
@@ -164,9 +169,20 @@ impl Replica {
           self.prune_through(through, true, out);
           if let Some(active) = self.activate_effective_cfgs() {
             self.on_committed_config_applied(active.effective_slot, out);
+            let same_as_pending = installed_pending_cfg
+              .as_ref()
+              .is_some_and(|pc| pc.cfg_epoch == active.cfg_epoch);
+            if !same_as_pending {
+              out.push(Action::ConfigChanged {
+                decided_slot: None,
+                cfg: active,
+              });
+            }
+          }
+          if let Some(pc) = installed_pending_cfg {
             out.push(Action::ConfigChanged {
               decided_slot: None,
-              cfg: active,
+              cfg: pc,
             });
           }
           out.push(Action::SnapshotInstalled(snap));
@@ -236,6 +252,55 @@ impl Replica {
       .retain(|&s| s < effective_slot || self.register_map.contains_key(&s));
   }
 
+  pub(super) fn validate_snapshot_cfgs(
+    voter_cfg: Option<&VoterConfig>,
+    pending_cfg: Option<&VoterConfig>,
+    through: Slot,
+    min_voter_epoch: Option<u64>,
+  ) -> ConsensusResult<()> {
+    let Some(next_slot) = through.0.checked_add(1).map(Slot) else {
+      return Err(ConsensusErr::CorruptSnapshot);
+    };
+    if let Some(vc) = voter_cfg {
+      vc.validate().map_err(|_| ConsensusErr::CorruptSnapshot)?;
+      if vc.effective_slot > next_slot || min_voter_epoch.is_some_and(|min| vc.cfg_epoch < min) {
+        return Err(ConsensusErr::CorruptSnapshot);
+      }
+    }
+    if let Some(pc) = pending_cfg {
+      let Some(vc) = voter_cfg else {
+        return Err(ConsensusErr::CorruptSnapshot);
+      };
+      pc.validate().map_err(|_| ConsensusErr::CorruptSnapshot)?;
+      let Some(expected_ep) = vc.cfg_epoch.checked_add(1) else {
+        return Err(ConsensusErr::CorruptSnapshot);
+      };
+      let max_eff = Slot(through.0.saturating_add(CFG_LAG));
+      if pc.cfg_epoch != expected_ep
+        || pc.effective_slot <= next_slot
+        || pc.effective_slot > max_eff
+      {
+        return Err(ConsensusErr::CorruptSnapshot);
+      }
+      let valid_transition = match (&vc.phase, &pc.phase) {
+        (VoterPhase::Single { voter_li: old_v }, VoterPhase::Joint { old_li, new_li }) => {
+          old_li == old_v && new_li != old_v
+        }
+        (
+          VoterPhase::Joint {
+            new_li: joint_new, ..
+          },
+          VoterPhase::Single { voter_li },
+        ) => voter_li == joint_new,
+        _ => false,
+      };
+      if !valid_transition {
+        return Err(ConsensusErr::CorruptSnapshot);
+      }
+    }
+    Ok(())
+  }
+
   pub(super) fn on_install_snapshot(
     &mut self,
     snap: Snapshot,
@@ -249,23 +314,12 @@ impl Replica {
     {
       return Err(ConsensusErr::CorruptSnapshot);
     }
-    if let Some(vc) = &snap.voter_cfg
-      && (vc.effective_slot > Slot(snap.through_slot.0.saturating_add(1))
-        || vc.cfg_epoch < self.committed_cfg.cfg_epoch)
-    {
-      return Err(ConsensusErr::CorruptSnapshot);
-    }
-    if let Some(pc) = &snap.pending_cfg {
-      let Some(vc) = &snap.voter_cfg else {
-        return Err(ConsensusErr::CorruptSnapshot);
-      };
-      if pc.cfg_epoch != vc.cfg_epoch.saturating_add(1)
-        || pc.effective_slot <= Slot(snap.through_slot.0.saturating_add(1))
-        || pc.effective_slot > Slot(snap.through_slot.0.saturating_add(CFG_LAG))
-      {
-        return Err(ConsensusErr::CorruptSnapshot);
-      }
-    }
+    Self::validate_snapshot_cfgs(
+      snap.voter_cfg.as_ref(),
+      snap.pending_cfg.as_ref(),
+      snap.through_slot,
+      Some(self.committed_cfg.cfg_epoch),
+    )?;
     let min_local = self.next_commit_slot.max(
       self
         .pending_snap_through
@@ -281,7 +335,6 @@ impl Replica {
     let target_next = self
       .next_commit_slot
       .max(target_through.0.saturating_add(1));
-    self.pending_snap_through = Some(target_through);
     let target_cfg = match &snap.voter_cfg {
       Some(vc) => vc.clone(),
       None => self.committed_cfg.clone(),
@@ -291,7 +344,11 @@ impl Replica {
       .iter()
       .find(|(origin, ..)| *origin == self.self_id)
       .map_or(0, |(_, inc, _)| *inc);
-    let target_inc = self.incarnation.max(snap_self_inc.saturating_add(1));
+    let next_snap_inc = snap_self_inc
+      .checked_add(1)
+      .ok_or(ConsensusErr::CorruptSnapshot)?;
+    let target_inc = self.incarnation.max(next_snap_inc);
+    self.pending_snap_through = Some(target_through);
     let records = self.export_checkpoint_with_cfg(
       Some(snap.clone()),
       Some(target_through),

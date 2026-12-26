@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub use cfg::cfg_for;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
-use quepaxa_io::{Action, ConfigCmd, Envelope, Input, PersistMode, PersistRecord, Replica, Slot};
+use quepaxa_io::{
+  Action, ConfigCmd, Envelope, Input, PersistMode, PersistRecord, Replica, Slot, ValueKey,
+  VoterConfig,
+};
 
 pub struct ReconfigSim {
   pub genesis: Vec<NodeId>,
@@ -15,6 +18,9 @@ pub struct ReconfigSim {
   pub replica_map: HashMap<NodeId, Replica>,
   pub disk_map: HashMap<NodeId, Vec<PersistRecord>>,
   pub decided_by_slot: BTreeMap<Slot, BTreeSet<Vec<u8>>>,
+  pub decided_keys_by_slot: BTreeMap<Slot, BTreeSet<(ValueKey, Vec<u8>)>>,
+  pub cfg_by_epoch: BTreeMap<u64, VoterConfig>,
+  pub seen_cfg_by_node: BTreeMap<NodeId, BTreeSet<u64>>,
   pub blocked: HashSet<(NodeId, NodeId)>,
   pub queue: VecDeque<Envelope>,
 }
@@ -34,6 +40,9 @@ impl ReconfigSim {
       replica_map,
       disk_map,
       decided_by_slot: BTreeMap::new(),
+      decided_keys_by_slot: BTreeMap::new(),
+      cfg_by_epoch: BTreeMap::new(),
+      seen_cfg_by_node: BTreeMap::new(),
       blocked: HashSet::new(),
       queue: VecDeque::new(),
     }
@@ -104,7 +113,14 @@ impl ReconfigSim {
             self.queue.push_back(env);
           }
         }
-        Action::Commit { slot, payload, .. } => {
+        Action::Commit { slot, key, payload } => {
+          let key_set = self.decided_keys_by_slot.entry(slot).or_default();
+          key_set.insert((key, payload.clone()));
+          assert!(
+            key_set.len() <= 1,
+            "split brain (key, payload) at {slot}: {} distinct decisions",
+            key_set.len()
+          );
           let set = self.decided_by_slot.entry(slot).or_default();
           set.insert(payload);
           assert!(
@@ -122,10 +138,28 @@ impl ReconfigSim {
             set.len()
           );
         }
-        Action::NeedSnapshot { .. }
-        | Action::SnapshotInstalled(_)
-        | Action::ConfigChanged { .. }
-        | Action::Dropped { .. } => {}
+        Action::ConfigChanged { cfg, .. } => {
+          let fresh = self
+            .seen_cfg_by_node
+            .entry(node)
+            .or_default()
+            .insert(cfg.cfg_epoch);
+          assert!(
+            fresh,
+            "duplicate ConfigChanged on {node} for epoch {}",
+            cfg.cfg_epoch
+          );
+          if let Some(prev) = self.cfg_by_epoch.get(&cfg.cfg_epoch) {
+            assert_eq!(
+              prev, &cfg,
+              "cross-replica ConfigChanged mismatch at epoch {}",
+              cfg.cfg_epoch
+            );
+          } else {
+            self.cfg_by_epoch.insert(cfg.cfg_epoch, cfg);
+          }
+        }
+        Action::NeedSnapshot { .. } | Action::SnapshotInstalled(_) | Action::Dropped { .. } => {}
       }
     }
     for id in ack_li {

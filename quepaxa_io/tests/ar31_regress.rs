@@ -36,7 +36,7 @@ fn all_records(acts: &[Action]) -> Vec<PersistRecord> {
 }
 
 #[test]
-fn ar31_01_repeated_higher_slot_reject_preserves_noop_proposer_and_seq() {
+fn ar31_01_repeated_commit_preserves_cfg_noop_proposer_and_seq() {
   let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
   let mut rep = Replica::new(cfg_for(a, &[a, b, c])).unwrap();
   let mut disk = Vec::new();
@@ -54,6 +54,7 @@ fn ar31_01_repeated_higher_slot_reject_preserves_noop_proposer_and_seq() {
           slot: Slot(s),
           req_step: reply_step,
           cfg_epoch: 0,
+          req_incarnation: 1,
           summary: Summary {
             step: reply_step,
             first: Some(Proposal {
@@ -172,6 +173,7 @@ fn ar31_01_concurrent_joint_record_preserves_active_user_proposal_and_fast_path(
         slot: Slot(0),
         req_step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: FIRST_STEP,
           first: Some(Proposal {
@@ -196,6 +198,7 @@ fn ar31_01_concurrent_joint_record_preserves_active_user_proposal_and_fast_path(
         slot: Slot(0),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: 100,
           key: ValueKey {
@@ -224,6 +227,7 @@ fn ar31_01_concurrent_joint_record_preserves_active_user_proposal_and_fast_path(
         slot: Slot(0),
         req_step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: FIRST_STEP,
           first: Some(Proposal {

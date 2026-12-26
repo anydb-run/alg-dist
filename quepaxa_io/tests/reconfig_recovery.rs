@@ -38,6 +38,7 @@ fn spoof_votes_from(
         slot,
         step: FIRST_STEP,
         cfg_epoch,
+        req_incarnation: 1,
         proposal: fake_prop.clone(),
       },
     };
@@ -55,6 +56,7 @@ fn spoof_votes_from(
         slot,
         req_step: FIRST_STEP,
         cfg_epoch,
+        req_incarnation: 1,
         summary: Summary {
           step: FIRST_STEP,
           first: Some(fake_prop.clone()),

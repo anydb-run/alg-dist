@@ -58,6 +58,7 @@ fn decided_recipients_for_local_proposal(
         slot,
         req_step: FIRST_STEP,
         cfg_epoch: rep.committed_cfg().cfg_epoch,
+        req_incarnation: rep.incarnation(),
         summary: Summary {
           step: FIRST_STEP,
           first: Some(prop.clone()),
@@ -233,6 +234,7 @@ fn rv31_01_joint_config_and_normalize_voter_li_invariants() -> Void {
       slot: Slot(0),
       req_step: FIRST_STEP,
       cfg_epoch: 0,
+      req_incarnation: 1,
       summary: Summary {
         step: FIRST_STEP,
         first: Some(cmd_prop.clone()),

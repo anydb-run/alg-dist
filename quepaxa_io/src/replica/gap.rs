@@ -39,16 +39,18 @@ impl Replica {
       cands
         .into_iter()
         .flatten()
-        .find(|p| !ConfigCmd::is_reserved_payload(&p.payload))
+        .find(|p| {
+          !ConfigCmd::is_reserved_payload(&p.payload) && !self.is_stale_incarnation_key(p.key)
+        })
         .or_else(|| {
-          cands
-            .into_iter()
-            .flatten()
-            .find(|p| !ConfigCmd::is_config_payload(&p.payload))
+          cands.into_iter().flatten().find(|p| {
+            !ConfigCmd::is_config_payload(&p.payload) && !self.is_stale_incarnation_key(p.key)
+          })
         })
         .cloned()
     });
     let mut buf = StepBuf::new(self.next_commit_slot);
+    let mut alloc_next_seq: Option<u64> = None;
     let value = if let Some(prop) = existing_non_cfg {
       Proposal {
         priority: 0,
@@ -56,16 +58,12 @@ impl Replica {
         payload: prop.payload,
       }
     } else {
-      if !self.incarnation_persisted {
-        buf
-          .dur_rec
-          .push(PersistRecord::Incarnation(self.incarnation));
-      }
+      let Some(next_seq) = self.next_seq.checked_add(1) else {
+        out.extend(self.fence());
+        return;
+      };
       let seq = self.next_seq;
-      self.next_seq = self.next_seq.saturating_add(1);
-      buf.dur_rec.push(PersistRecord::Seq {
-        next_seq: self.next_seq,
-      });
+      alloc_next_seq = Some(next_seq);
       Proposal {
         priority: 0,
         key: ValueKey {
@@ -83,6 +81,15 @@ impl Replica {
         return;
       }
     };
+    if let Some(next_seq) = alloc_next_seq {
+      if !self.incarnation_persisted {
+        buf
+          .dur_rec
+          .push(PersistRecord::Incarnation(self.incarnation));
+      }
+      self.next_seq = next_seq;
+      buf.dur_rec.push(PersistRecord::Seq { next_seq });
+    }
     self.proposer_map.insert(slot, proposer);
     self.gap_first_seen.remove(&slot);
     self.drive_proposer_local(slot, &mut buf);

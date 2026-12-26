@@ -14,11 +14,6 @@ const KIND_JOINT: u8 = 1;
 const KIND_FINALIZE: u8 = 2;
 const KIND_NOOP: u8 = 3;
 
-// Fixed little-endian CRC32 IEEE checksum matching `durable::crc32(&NOOP_FRAME[..9])`.
-const NOOP_FRAME: [u8; CFG_MAGIC.len() + 1 + 4] = [
-  0, b'Q', b'P', b'X', b'C', b'F', b'G', b'1', KIND_NOOP, 0xEE, 0x6C, 0x20, 0x37,
-];
-
 /// Committed voting phase of the witness group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoterPhase {
@@ -169,19 +164,38 @@ impl ConfigCmd {
   #[must_use]
   pub fn decode(raw: &[u8]) -> Option<Self> {
     let (kind, body) = verify_ctrl_frame(raw)?;
-    decode_ctrl_body(kind, body)
+    Some(match parse_ctrl_body(kind, body)? {
+      ParsedConfigCmd::Joint {
+        cfg_epoch,
+        old_li,
+        new_li,
+      } => Self::Joint {
+        cfg_epoch,
+        old_li: old_li.into_vec(),
+        new_li: new_li.into_vec(),
+      },
+      ParsedConfigCmd::Finalize { cfg_epoch, new_li } => Self::Finalize {
+        cfg_epoch,
+        new_li: new_li.into_vec(),
+      },
+    })
   }
 
   /// Returns `true` when `raw` decodes as a valid CRC32-verified [`ConfigCmd`].
   #[must_use]
   pub fn is_config_payload(raw: &[u8]) -> bool {
-    verify_ctrl_frame(raw).is_some_and(|(kind, body)| validate_ctrl_body(kind, body))
+    verify_ctrl_frame(raw).is_some_and(|(kind, body)| parse_ctrl_body(kind, body).is_some())
   }
 
   /// Encodes an internal gap-fill noop control frame using the consensus magic and CRC32 checksum.
   #[must_use]
   pub fn encode_noop() -> Vec<u8> {
-    NOOP_FRAME.to_vec()
+    let mut buf = Vec::with_capacity(CFG_MAGIC.len() + 1 + 4);
+    buf.extend_from_slice(&CFG_MAGIC);
+    buf.push(KIND_NOOP);
+    let checksum = crc32(&buf);
+    buf.extend_from_slice(&checksum.to_le_bytes());
+    buf
   }
 
   /// Returns `true` when `raw` is a valid CRC32-verified internal gap-fill noop control frame.
@@ -198,7 +212,7 @@ impl ConfigCmd {
     };
     match kind {
       KIND_NOOP => body.is_empty(),
-      _ => validate_ctrl_body(kind, body),
+      _ => parse_ctrl_body(kind, body).is_some(),
     }
   }
 
@@ -225,91 +239,105 @@ impl ConfigCmd {
 }
 
 fn verify_ctrl_frame(raw: &[u8]) -> Option<(u8, &[u8])> {
-  if raw.len() < CFG_MAGIC.len() + 1 + 4 || raw[..CFG_MAGIC.len()] != CFG_MAGIC {
+  let (payload, crc_tail) = raw.split_last_chunk::<4>()?;
+  let (&kind, body) = payload.strip_prefix(&CFG_MAGIC)?.split_first()?;
+  if crc32(payload) != u32::from_le_bytes(*crc_tail) {
     return None;
   }
-  let body_end = raw.len() - 4;
-  let want_crc = u32::from_le_bytes([
-    raw[body_end],
-    raw[body_end + 1],
-    raw[body_end + 2],
-    raw[body_end + 3],
-  ]);
-  if crc32(&raw[..body_end]) != want_crc {
-    return None;
-  }
-  Some((raw[CFG_MAGIC.len()], &raw[CFG_MAGIC.len() + 1..body_end]))
+  Some((kind, body))
 }
 
-fn validate_ctrl_body(kind: u8, cur: &[u8]) -> bool {
-  if cur.len() < 8 {
-    return false;
-  }
-  let rest = &cur[8..];
-  match kind {
-    KIND_JOINT => validate_raw_node_li(rest)
-      .and_then(validate_raw_node_li)
-      .is_some_and(|tail| tail.is_empty()),
-    KIND_FINALIZE => validate_raw_node_li(rest).is_some_and(|tail| tail.is_empty()),
-    _ => false,
+struct NodeSlice<'a>(&'a [[u8; 8]]);
+
+impl NodeSlice<'_> {
+  fn into_vec(self) -> Vec<NodeId> {
+    self
+      .0
+      .iter()
+      .map(|chunk| NodeId(u64::from_le_bytes(*chunk)))
+      .collect()
   }
 }
 
-fn validate_raw_node_li(mut cur: &[u8]) -> Option<&[u8]> {
-  if cur.len() < 2 {
-    return None;
+struct CtrlReader<'a> {
+  buf: &'a [u8],
+}
+
+impl<'a> CtrlReader<'a> {
+  #[inline]
+  fn read_u16(&mut self) -> Option<u16> {
+    let (chunk, rest) = self.buf.split_first_chunk::<2>()?;
+    self.buf = rest;
+    Some(u16::from_le_bytes(*chunk))
   }
-  let cnt = usize::from(u16::from_le_bytes([cur[0], cur[1]]));
-  cur = &cur[2..];
-  if cnt == 0 || cnt > MAX_WITNESS_MEMBER || cur.len() < cnt * 8 {
-    return None;
+
+  #[inline]
+  fn read_u64(&mut self) -> Option<u64> {
+    let (chunk, rest) = self.buf.split_first_chunk::<8>()?;
+    self.buf = rest;
+    Some(u64::from_le_bytes(*chunk))
   }
-  let mut prev: Option<NodeId> = None;
-  for _ in 0..cnt {
-    let id = NodeId(u64::from_le_bytes([
-      cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
-    ]));
-    if let Some(prev_id) = prev
-      && prev_id >= id
-    {
+
+  fn read_sorted_node_li(&mut self) -> Option<NodeSlice<'a>> {
+    let cnt = usize::from(self.read_u16()?);
+    if cnt == 0 || cnt > MAX_WITNESS_MEMBER {
       return None;
     }
-    prev = Some(id);
-    cur = &cur[8..];
-  }
-  Some(cur)
-}
-
-fn decode_ctrl_body(kind: u8, mut cur: &[u8]) -> Option<ConfigCmd> {
-  if cur.len() < 8 {
-    return None;
-  }
-  let cfg_epoch = u64::from_le_bytes([
-    cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
-  ]);
-  cur = &cur[8..];
-  match kind {
-    KIND_JOINT => {
-      let (old_li, rest) = read_node_li(cur)?;
-      let (new_li, rest) = read_node_li(rest)?;
-      if !rest.is_empty() {
+    let byte_len = cnt * 8;
+    let (raw_li, rest) = self.buf.split_at_checked(byte_len)?;
+    self.buf = rest;
+    let (chunks, rem) = raw_li.as_chunks::<8>();
+    if !rem.is_empty() {
+      return None;
+    }
+    let mut prev: Option<NodeId> = None;
+    for chunk in chunks {
+      let id = NodeId(u64::from_le_bytes(*chunk));
+      if let Some(prev_id) = prev
+        && prev_id >= id
+      {
         return None;
       }
-      validate_sorted_unique(&old_li).ok()?;
-      validate_sorted_unique(&new_li).ok()?;
-      Some(ConfigCmd::Joint {
+      prev = Some(id);
+    }
+    Some(NodeSlice(chunks))
+  }
+
+  #[inline]
+  const fn is_empty(&self) -> bool {
+    self.buf.is_empty()
+  }
+}
+
+enum ParsedConfigCmd<'a> {
+  Joint {
+    cfg_epoch: u64,
+    old_li: NodeSlice<'a>,
+    new_li: NodeSlice<'a>,
+  },
+  Finalize {
+    cfg_epoch: u64,
+    new_li: NodeSlice<'a>,
+  },
+}
+
+fn parse_ctrl_body(kind: u8, body: &[u8]) -> Option<ParsedConfigCmd<'_>> {
+  let mut r = CtrlReader { buf: body };
+  let cfg_epoch = r.read_u64()?;
+  match kind {
+    KIND_JOINT => {
+      let old_li = r.read_sorted_node_li()?;
+      let new_li = r.read_sorted_node_li()?;
+      r.is_empty().then_some(ParsedConfigCmd::Joint {
         cfg_epoch,
         old_li,
         new_li,
       })
     }
     KIND_FINALIZE => {
-      let (new_li, rest) = read_node_li(cur)?;
-      if !rest.is_empty() {
-        return None;
-      }
-      validate_sorted_unique(&new_li).ok()?;
-      Some(ConfigCmd::Finalize { cfg_epoch, new_li })
+      let new_li = r.read_sorted_node_li()?;
+      r.is_empty()
+        .then_some(ParsedConfigCmd::Finalize { cfg_epoch, new_li })
     }
     _ => None,
   }
@@ -351,24 +379,4 @@ fn write_node_li(buf: &mut Vec<u8>, li: &[NodeId]) {
   for &id in li {
     buf.extend_from_slice(&id.0.to_le_bytes());
   }
-}
-
-fn read_node_li(mut cur: &[u8]) -> Option<(Vec<NodeId>, &[u8])> {
-  if cur.len() < 2 {
-    return None;
-  }
-  let cnt = usize::from(u16::from_le_bytes([cur[0], cur[1]]));
-  cur = &cur[2..];
-  if cnt == 0 || cnt > MAX_WITNESS_MEMBER || cur.len() < cnt * 8 {
-    return None;
-  }
-  let mut out = Vec::with_capacity(cnt);
-  for _ in 0..cnt {
-    let id = u64::from_le_bytes([
-      cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
-    ]);
-    out.push(NodeId(id));
-    cur = &cur[8..];
-  }
-  Some((out, cur))
 }

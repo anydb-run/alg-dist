@@ -72,6 +72,7 @@ fn plan_a_ar51_01_5plus3_cfg_lag_prevents_split_brain_and_converges() {
         slot: Slot(1),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: joint.clone(),
       },
     }))
@@ -86,6 +87,7 @@ fn plan_a_ar51_01_5plus3_cfg_lag_prevents_split_brain_and_converges() {
         slot: Slot(3),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: 10,
           key: ValueKey {
@@ -123,6 +125,7 @@ fn plan_a_ar51_01_5plus3_cfg_lag_prevents_split_brain_and_converges() {
           slot: Slot(1),
           req_step: FIRST_STEP,
           cfg_epoch: 0,
+          req_incarnation: 1,
           summary: Summary {
             step: FIRST_STEP,
             first: Some(noop_prop.clone()),
@@ -178,6 +181,7 @@ fn plan_a_ar51_01_5plus3_cfg_lag_prevents_split_brain_and_converges() {
         slot: Slot(1),
         step: 5,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: joint,
       },
     }))
@@ -273,11 +277,10 @@ fn plan_a_ar61_01_fast_path_decided_config_not_discarded_by_gap_recovery() {
 
   let mut queue = std::collections::VecDeque::new();
   for _ in 0..8 {
-    for (id, rep, disk) in [(b, &mut rep_b, &mut disk_b), (c, &mut rep_c, &mut disk_c)] {
+    for (rep, disk) in [(&mut rep_b, &mut disk_b), (&mut rep_c, &mut disk_c)] {
       let t = rep.step(Input::Tick).unwrap();
       let f = ack_all(rep, t, disk);
       queue.extend(all_envelopes(&f));
-      let _ = id;
     }
     while let Some(env) = queue.pop_front() {
       let target = match env.to {
@@ -316,17 +319,9 @@ fn plan_a_ar61_01_fast_path_decided_config_not_discarded_by_gap_recovery() {
 
 #[test]
 fn plan_a_ar61_02_leader_unconditionally_adopts_higher_step_after_fast_reply() {
-  let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3));
-  let mut rep = Replica::new(cfg_for(a, &[a, b, c])).unwrap();
-  let mut disk = Vec::new();
+  let (a, b, c, n4, n5) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5));
 
-  let (own_key, p_acts) = rep.propose(b"leader-v1".to_vec()).unwrap();
-  let _ = ack_all(&mut rep, p_acts, &mut disk);
-
-  // Follower B sends a lower step-5 record reply first? No, test non-fast then fast or fast then higher step.
-  // 1) Follower B sends a fast-path reply (step=4, first=leader-v1, prev_agg=None) first -> doesn't decide in 3 nodes? Wait, in 5 nodes 2/3 fast replies need 3.
-  // Let's use 5 nodes: A (leader) receives 1 fast reply from B, then step=5 reply from C.
-  let (n4, n5) = (NodeId(4), NodeId(5));
+  // Leader A receives 1 fast reply from B, then step=5 reply from C.
   let mut rep5 = Replica::new(cfg_for(a, &[a, b, c, n4, n5])).unwrap();
   let mut disk5 = Vec::new();
   let (k5, p5) = rep5.propose(b"leader-v1".to_vec()).unwrap();
@@ -340,6 +335,7 @@ fn plan_a_ar61_02_leader_unconditionally_adopts_higher_step_after_fast_reply() {
         slot: Slot(0),
         req_step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: FIRST_STEP,
           first: Some(Proposal {
@@ -373,6 +369,7 @@ fn plan_a_ar61_02_leader_unconditionally_adopts_higher_step_after_fast_reply() {
         slot: Slot(0),
         req_step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: 5,
           first: Some(alt.clone()),
@@ -394,7 +391,6 @@ fn plan_a_ar61_02_leader_unconditionally_adopts_higher_step_after_fast_reply() {
     )),
     "AR61_02: Leader must unconditionally adopt reply.step > self.step, got {jump_envs:?}"
   );
-  let _ = (own_key, disk);
 }
 
 #[test]
@@ -444,11 +440,30 @@ fn plan_a_rl4_02_clean_disk_rejoin_raises_incarnation_and_rejects_stale() {
     }))
     .unwrap();
   let _ = ack_all(&mut rep_a, d1, &mut disk_a);
+  let d2 = rep_a
+    .step(Input::Msg(Envelope {
+      from: b,
+      to: a,
+      msg: Msg::Decided {
+        slot: Slot(2),
+        proposal: Proposal {
+          priority: 10,
+          key: ValueKey {
+            origin: b,
+            incarnation: 2,
+            seq: 1,
+          },
+          payload: b"b-inc2-s1".to_vec(),
+        },
+      },
+    }))
+    .unwrap();
+  let _ = ack_all(&mut rep_a, d2, &mut disk_a);
 
-  // Compact through Slot(1) -> Snapshot preserves origin_watermarks [(A, 1, 1), (B, 1, 1)].
-  let (snap, comp_act) = rep_a.compact_through(Slot(1), b"snap-1".to_vec()).unwrap();
+  // Compact through Slot(2) -> Snapshot preserves origin_watermarks [(A, 1, 1), (B, 2, 1)].
+  let (snap, comp_act) = rep_a.compact_through(Slot(2), b"snap-2".to_vec()).unwrap();
   assert!(snap.origin_watermarks.contains(&(a, 1, 1)));
-  assert!(snap.origin_watermarks.contains(&(b, 1, 1)));
+  assert!(snap.origin_watermarks.contains(&(b, 2, 1)));
   if let Action::Persist {
     id, mode, records, ..
   } = comp_act
@@ -473,16 +488,17 @@ fn plan_a_rl4_02_clean_disk_rejoin_raises_incarnation_and_rejects_stale() {
   assert_ne!(k0, k_new);
   let _ = ack_all(&mut rejoined_a, p_new, &mut disk_rejoin);
 
-  // On rep_a (with snap_watermarks), stale (B, inc=1, seq=1) RecordReq is rejected,
-  // while fresh (B, inc=2, seq=1) RecordReq at Slot(2) is accepted cleanly.
+  // On rep_a (with snap_watermarks (B, 2, 1)), stale (B, inc=1, seq=1) RecordReq is rejected,
+  // while fresh (B, inc=2, seq=2) RecordReq at Slot(3) is accepted cleanly (`UR1_03`).
   let stale_b = rep_a
     .step(Input::Msg(Envelope {
       from: b,
       to: a,
       msg: Msg::RecordReq {
-        slot: Slot(2),
+        slot: Slot(3),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: 10,
           key: ValueKey {
@@ -505,15 +521,16 @@ fn plan_a_rl4_02_clean_disk_rejoin_raises_incarnation_and_rejects_stale() {
       from: b,
       to: a,
       msg: Msg::RecordReq {
-        slot: Slot(2),
+        slot: Slot(3),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 2,
         proposal: Proposal {
           priority: 10,
           key: ValueKey {
             origin: b,
             incarnation: 2,
-            seq: 1,
+            seq: 2,
           },
           payload: b"fresh-b".to_vec(),
         },
@@ -524,7 +541,7 @@ fn plan_a_rl4_02_clean_disk_rejoin_raises_incarnation_and_rejects_stale() {
   assert!(fresh_envs.iter().any(|e| matches!(
     e.msg,
     Msg::RecordReply {
-      slot: Slot(2),
+      slot: Slot(3),
       req_step: FIRST_STEP,
       ..
     }

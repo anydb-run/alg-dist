@@ -111,13 +111,13 @@ fn run_ar21_01_counterexample1(probe_higher_step_peer: bool) -> Void {
   assert_eq!(sim.replica_map[&e].committed_slot(), Some(Slot(2)));
   assert!(sim.disk_map[&d].iter().any(|r| matches!(
     r,
-    PersistRecord::Register { slot: Slot(3), register }
+    PersistRecord::Register { slot: Slot(3), register, .. }
       if register.step == 6
         && register.prev_agg.as_ref().is_some_and(|p| p.payload == b"v1-slot-3")
   )));
 
   // C advances Slot(4) with v2 while D and E still lack Decided(3, v1).
-  let (_, c4) = sim
+  let (c4_key, c4) = sim
     .replica_map
     .get_mut(&c)
     .unwrap()
@@ -138,7 +138,7 @@ fn run_ar21_01_counterexample1(probe_higher_step_peer: bool) -> Void {
   sim.apply_act(b, b_joint);
   assert!(sim.disk_map[&b].iter().any(|r| matches!(
     r,
-    PersistRecord::Register { slot: Slot(3), register } if register.contains_config()
+    PersistRecord::Register { slot: Slot(3), register, .. } if register.contains_config()
   )));
 
   if probe_higher_step_peer {
@@ -152,6 +152,7 @@ fn run_ar21_01_counterexample1(probe_higher_step_peer: bool) -> Void {
         slot: Slot(3),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: 100,
           key: ValueKey {
@@ -194,11 +195,7 @@ fn run_ar21_01_counterexample1(probe_higher_step_peer: bool) -> Void {
         slot: Slot(4),
         proposal: Proposal {
           priority: LEADER_PRIORITY,
-          key: ValueKey {
-            origin: c,
-            incarnation: 0,
-            seq: 2,
-          },
+          key: c4_key,
           payload: b"v2-slot-4".to_vec(),
         },
       },
@@ -249,7 +246,7 @@ fn ar21_01_counterexample1_decided_higher_slot_and_reject_preserve_v1() -> Void 
 }
 
 #[test]
-fn ar21_01_counterexample2_joint_not_split_brained_by_higher_slot_reject() -> Void {
+fn ar21_01_counterexample2_joint_not_split_brained_under_plan_a() -> Void {
   let (a, b, c, d, e, f) = (
     NodeId(1),
     NodeId(2),
@@ -288,6 +285,7 @@ fn ar21_01_counterexample2_joint_not_split_brained_by_higher_slot_reject() -> Vo
         slot: Slot(4),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: Proposal {
           priority: 88,
           key: ValueKey {
@@ -359,6 +357,7 @@ fn ar21_01_counterexample2_joint_not_split_brained_by_higher_slot_reject() -> Vo
         slot: Slot(4),
         step: FIRST_STEP,
         cfg_epoch: 0,
+        req_incarnation: 1,
         proposal: s4_prop,
       },
     }))?;
