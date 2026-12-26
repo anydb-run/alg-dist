@@ -42,6 +42,9 @@ impl Replica {
     track_live: bool,
     out: &mut Vec<Action>,
   ) -> ConsensusResult<(Slot, ValueKey)> {
+    if self.pending_install_through.is_some() {
+      return Err(ConsensusErr::ReconfigInProgress);
+    }
     let slot = self.next_open_slot();
     if slot.0 >= self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP) {
       return Err(ConsensusErr::PipelineFull {
@@ -102,7 +105,7 @@ impl Replica {
       return Err(ConsensusErr::InvalidConfig);
     }
     let slot = self.next_open_slot();
-    if self.pending_snap_through.is_some()
+    if self.pending_install_through.is_some()
       || self.has_uncommitted_config()
       || (self.has_pending_effective_config() && slot >= self.latest_cfg().effective_slot)
       || self.is_reconfig_draining()

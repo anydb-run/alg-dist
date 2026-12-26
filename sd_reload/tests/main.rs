@@ -4,12 +4,19 @@ use core::{
   pin::{Pin, pin},
   task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
-use std::{env, fs, path::Path, process, rc::Rc, time::Duration};
+use std::{
+  env, fs,
+  path::{Path, PathBuf},
+  process,
+  rc::Rc,
+  time::Duration,
+};
 
 use aok::{OK, Void};
 use sd_reload::{
   DrainGate, Error, GracefulReload, Signal, WarnReload, clear, install, notify_ready,
-  notify_reloading, notify_status, notify_stopping, parse_listen_env, platform, poll, reexec, take,
+  notify_reloading, notify_status, notify_stopping, parse_listen_env, platform, poll, reexec,
+  resolve_reexec_bin_from, take,
 };
 
 #[ctor::ctor(unsafe)]
@@ -378,5 +385,94 @@ fn drain_gate_drop_releases_canceled_wakers_without_unbounded_growth() -> Void {
   for c in drain_cnts {
     assert_eq!(c.get(), 0);
   }
+  OK
+}
+
+struct CwdGuard {
+  orig: PathBuf,
+  tmp_root: PathBuf,
+}
+
+impl Drop for CwdGuard {
+  fn drop(&mut self) {
+    let _ = env::set_current_dir(&self.orig);
+    let _ = fs::remove_dir_all(&self.tmp_root);
+  }
+}
+
+#[test]
+fn resolve_reexec_bin_from_ignores_relative_argv0_and_uses_current_exe() -> Void {
+  let orig = env::current_dir()?;
+  let tmp_root = env::temp_dir().join(format!("sd-reload-ur2-05-{}", process::id()));
+  let _ = fs::remove_dir_all(&tmp_root);
+  let cwd_dir = tmp_root.join("cwd");
+  let real_dir = tmp_root.join("real/path");
+  fs::create_dir_all(&cwd_dir)?;
+  fs::create_dir_all(&real_dir)?;
+  let _guard = CwdGuard {
+    orig,
+    tmp_root: tmp_root.clone(),
+  };
+
+  let decoy = cwd_dir.join("anydb");
+  fs::write(&decoy, b"decoy-cwd")?;
+  let real_bin = real_dir.join("anydb");
+  fs::write(&real_bin, b"real-bin")?;
+  let deleted_exe = real_dir.join("anydb (deleted)");
+  let fallback = Path::new("/fallback/anydb");
+
+  env::set_current_dir(&cwd_dir)?;
+
+  // Bare name and relative argv0 must ignore `./anydb` and resolve `current_exe`.
+  assert_eq!(
+    resolve_reexec_bin_from(
+      None,
+      Some(PathBuf::from("anydb")),
+      Some(deleted_exe.clone()),
+      fallback,
+    ),
+    real_bin
+  );
+  assert_eq!(
+    resolve_reexec_bin_from(
+      None,
+      Some(PathBuf::from("./anydb")),
+      Some(deleted_exe.clone()),
+      fallback,
+    ),
+    real_bin
+  );
+
+  // Absolute argv0 still takes precedence over `current_exe`, including ` (deleted)` paths.
+  let abs_deleted_argv0 = cwd_dir.join("anydb (deleted)");
+  assert_eq!(
+    resolve_reexec_bin_from(
+      None,
+      Some(decoy.clone()),
+      Some(deleted_exe.clone()),
+      fallback
+    ),
+    decoy
+  );
+  assert_eq!(
+    resolve_reexec_bin_from(
+      None,
+      Some(abs_deleted_argv0),
+      Some(deleted_exe.clone()),
+      fallback,
+    ),
+    decoy
+  );
+
+  // Explicit `cli_bin_path` keeps relative-path support untouched.
+  assert_eq!(
+    resolve_reexec_bin_from(
+      Some(PathBuf::from("anydb")),
+      None,
+      Some(deleted_exe),
+      fallback,
+    ),
+    PathBuf::from("anydb")
+  );
   OK
 }

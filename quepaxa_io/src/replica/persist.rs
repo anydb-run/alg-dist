@@ -2,7 +2,7 @@
 
 use super::{
   Replica, merge_origin_watermark,
-  types::{Action, CFG_LAG, PersistEffect, StepBuf},
+  types::{Action, CFG_LAG, DropReason, PersistEffect, ReconfigStage, StepBuf},
 };
 use crate::{
   config::{ConfigCmd, VoterConfig, VoterPhase},
@@ -115,8 +115,8 @@ impl Replica {
             self.snap_through = Some(through);
             self.prune_through(through, false, out);
           }
-          if self.pending_snap_through == Some(through) {
-            self.pending_snap_through = None;
+          if self.pending_compact_through == Some(through) {
+            self.pending_compact_through = None;
           }
         }
         PersistEffect::InstallSnapshot(snap) => {
@@ -135,6 +135,7 @@ impl Replica {
             self.next_seq = 1;
             self.incarnation_persisted = true;
           }
+          let mut installed_voter_cfg = None;
           let mut installed_pending_cfg = None;
           if let Some(vc) = &snap.voter_cfg {
             if vc.validate().is_err() {
@@ -143,6 +144,7 @@ impl Replica {
             }
             if vc.cfg_epoch > self.latest_cfg().cfg_epoch {
               self.schedule_committed_cfg(vc.clone());
+              installed_voter_cfg = Some(vc.clone());
             }
           }
           if let Some(pc) = &snap.pending_cfg {
@@ -159,25 +161,26 @@ impl Replica {
           if self.snap_through.is_none_or(|prev| through > prev) {
             self.snap_through = Some(through);
           }
-          if self.pending_snap_through == Some(through) {
-            self.pending_snap_through = None;
+          if self.pending_install_through == Some(through) {
+            self.pending_install_through = None;
+          }
+          if self.pending_compact_through.is_some_and(|s| s <= through) {
+            self.pending_compact_through = None;
           }
           let snap_next = through.0.saturating_add(1);
           self.next_commit_slot = self.next_commit_slot.max(snap_next);
           self.durable_next_commit_slot = self.durable_next_commit_slot.max(snap_next);
           self.note_known_slot(through);
           self.prune_through(through, true, out);
+          self.prune_stale_incarnation_proposers(out);
           if let Some(active) = self.activate_effective_cfgs() {
             self.on_committed_config_applied(active.effective_slot, out);
-            let same_as_pending = installed_pending_cfg
-              .as_ref()
-              .is_some_and(|pc| pc.cfg_epoch == active.cfg_epoch);
-            if !same_as_pending {
-              out.push(Action::ConfigChanged {
-                decided_slot: None,
-                cfg: active,
-              });
-            }
+          }
+          if let Some(vc) = installed_voter_cfg {
+            out.push(Action::ConfigChanged {
+              decided_slot: None,
+              cfg: vc,
+            });
           }
           if let Some(pc) = installed_pending_cfg {
             out.push(Action::ConfigChanged {
@@ -208,6 +211,45 @@ impl Replica {
         .count();
       if can_drive_reconfig(emitted_persists) {
         self.try_drive_reconfig(out);
+      }
+    }
+  }
+
+  fn prune_stale_incarnation_proposers(&mut self, out: &mut Vec<Action>) {
+    let mut stale_slots: Vec<Slot> = self
+      .proposer_map
+      .iter()
+      .filter_map(|(&s, p)| {
+        let own_key = p.own_key();
+        let stale_self = own_key.origin == self.self_id && own_key.incarnation < self.incarnation;
+        (stale_self || self.is_stale_incarnation_key(own_key)).then_some(s)
+      })
+      .collect();
+    stale_slots.sort_unstable();
+    for s in stale_slots {
+      if let Some(p) = self.proposer_map.remove(&s) {
+        let own_key = p.own_key();
+        if self.live_proposals.remove(&own_key).is_some() {
+          out.push(Action::Dropped {
+            key: own_key,
+            slot: Some(s),
+            reason: DropReason::SnapshotCovered,
+          });
+        }
+        if p.is_config_proposal()
+          && let Some(reconf) = &mut self.reconfig_state
+        {
+          match reconf.stage {
+            ReconfigStage::JointInFlight { slot: rs } if rs == s => {
+              reconf.stage = ReconfigStage::WaitingCatchup;
+              reconf.drain_deadline_tick = None;
+            }
+            ReconfigStage::FinalizeInFlight { slot: rs } if rs == s => {
+              reconf.stage = ReconfigStage::JointCommitted;
+            }
+            _ => {}
+          }
+        }
       }
     }
   }
@@ -320,11 +362,18 @@ impl Replica {
       snap.through_slot,
       Some(self.committed_cfg.cfg_epoch),
     )?;
-    let min_local = self.next_commit_slot.max(
-      self
-        .pending_snap_through
-        .map_or(0, |s| s.0.saturating_add(1)),
-    );
+    let min_local = self
+      .next_commit_slot
+      .max(
+        self
+          .pending_install_through
+          .map_or(0, |s| s.0.saturating_add(1)),
+      )
+      .max(
+        self
+          .pending_compact_through
+          .map_or(0, |s| s.0.saturating_add(1)),
+      );
     if snap.through_slot.0 < min_local {
       return Err(ConsensusErr::StaleSnapshot {
         snap_slot: snap.through_slot,
@@ -348,7 +397,7 @@ impl Replica {
       .checked_add(1)
       .ok_or(ConsensusErr::CorruptSnapshot)?;
     let target_inc = self.incarnation.max(next_snap_inc);
-    self.pending_snap_through = Some(target_through);
+    self.pending_install_through = Some(target_through);
     let records = self.export_checkpoint_with_cfg(
       Some(snap.clone()),
       Some(target_through),

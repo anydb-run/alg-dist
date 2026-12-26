@@ -56,7 +56,8 @@ pub struct Replica {
   durable_next_commit_slot: u64,
   max_known_slot: Option<u64>,
   snap_through: Option<Slot>,
-  pending_snap_through: Option<Slot>,
+  pending_compact_through: Option<Slot>,
+  pending_install_through: Option<Slot>,
   snap_watermarks: BTreeMap<NodeId, (u64, u64)>,
   register_map: HashMap<Slot, RegisterEntry>,
   proposer_map: HashMap<Slot, SlotProposer>,
@@ -134,7 +135,8 @@ impl Replica {
       durable_next_commit_slot: 0,
       max_known_slot: None,
       snap_through: None,
-      pending_snap_through: None,
+      pending_compact_through: None,
+      pending_install_through: None,
       snap_watermarks: BTreeMap::new(),
       register_map: HashMap::new(),
       proposer_map: HashMap::new(),
@@ -311,7 +313,10 @@ impl Replica {
         local_slot: cur_snap,
       });
     }
-    if let Some(pending_snap) = self.pending_snap_through
+    if self.pending_install_through.is_some() {
+      return Err(ConsensusErr::ReconfigInProgress);
+    }
+    if let Some(pending_snap) = self.pending_compact_through
       && slot <= pending_snap
     {
       return Err(ConsensusErr::StaleSnapshot {
@@ -335,7 +340,7 @@ impl Replica {
     let snap = Snapshot::new_with_cfg(slot, state_byte, next_cfg)
       .with_pending_cfg(pending_cfg)
       .with_origin_watermarks(watermarks);
-    self.pending_snap_through = Some(slot);
+    self.pending_compact_through = Some(slot);
     let records = self.export_checkpoint_with_cfg(
       Some(snap.clone()),
       Some(slot),

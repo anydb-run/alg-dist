@@ -21,6 +21,7 @@ impl Replica {
 
   pub(super) fn drive_gap_slot(&mut self, slot: Slot, out: &mut Vec<Action>) {
     if self.fenced
+      || self.pending_install_through.is_some()
       || !self.config_at(slot).is_voter(self.self_id)
       || slot.0 < self.next_commit_slot
       || self.snap_through.is_some_and(|s| slot <= s)
@@ -97,7 +98,7 @@ impl Replica {
   }
 
   pub(super) fn drive_stalled_gaps(&mut self, out: &mut Vec<Action>) {
-    if self.fenced {
+    if self.fenced || self.pending_install_through.is_some() {
       return;
     }
     let Some(max_active) = self.max_active_slot() else {

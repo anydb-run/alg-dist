@@ -173,10 +173,8 @@ impl Replica {
     // above snap_through reconstruct the full cfg_history in strictly ascending order.
     if let Some((through, snap_cfg, pending_cfg)) = snap_cfg_seen {
       Self::validate_snapshot_cfgs(snap_cfg.as_ref(), pending_cfg.as_ref(), through, None)?;
+      let next_slot = Slot(through.0.saturating_add(1));
       if let Some(svc) = &snap_cfg {
-        let Some(next_slot) = through.0.checked_add(1).map(Slot) else {
-          return Err(ConsensusErr::CorruptSnapshot);
-        };
         if let Some(mvc) = &meta_voter_cfg
           && mvc.effective_slot <= next_slot
           && mvc.cfg_epoch > svc.cfg_epoch
@@ -185,9 +183,6 @@ impl Replica {
         }
         self.schedule_committed_cfg(svc.clone());
       } else if let Some(mvc) = &meta_voter_cfg {
-        let Some(next_slot) = through.0.checked_add(1).map(Slot) else {
-          return Err(ConsensusErr::CorruptSnapshot);
-        };
         if mvc.effective_slot <= next_slot {
           self.schedule_committed_cfg(mvc.clone());
         } else if mvc.cfg_epoch > 0 {

@@ -50,7 +50,7 @@ pub fn resolve_reexec_bin_from(
 ) -> PathBuf {
   match cli_bin_path
     .and_then(usable_bin_path)
-    .or_else(|| argv0.and_then(usable_bin_path))
+    .or_else(|| argv0.filter(|p| p.is_absolute()).and_then(usable_bin_path))
     .or_else(|| current_exe.and_then(usable_bin_path))
   {
     Some(path) => path,

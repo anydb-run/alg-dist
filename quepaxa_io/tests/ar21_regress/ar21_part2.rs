@@ -346,10 +346,10 @@ fn ar31_03_step_persisted_with_accounts_drain_before_reconfig() -> Void {
       },
     }))?;
     let _ = ack_all(&mut r2, hb_acts, &mut Vec::new());
-    let snap = Snapshot::new(Slot(1), b"snap-0-1".to_vec());
-    let snap_pid = first_pid(&r2.step(Input::InstallSnapshot(snap))?);
     let reconf_acts = r2.begin_reconfig(vec![a, b, d])?;
     let _ = ack_all(&mut r2, reconf_acts, &mut Vec::new());
+    let snap = Snapshot::new(Slot(1), b"snap-0-1".to_vec());
+    let snap_pid = first_pid(&r2.step(Input::InstallSnapshot(snap))?);
 
     let mut snap_emitted = None;
     let snap_out = r2.step_persisted_with(snap_pid, |emitted| {

@@ -206,7 +206,8 @@ impl Replica {
         "propose_finalize requires active Joint phase",
       ));
     };
-    if self.has_uncommitted_work()
+    if self.pending_install_through.is_some()
+      || self.has_uncommitted_work()
       || self.has_uncommitted_config()
       || self.has_pending_effective_config()
     {
@@ -241,7 +242,8 @@ impl Replica {
     if !self.committed_cfg.is_voter(self.self_id) {
       return Err(ConsensusErr::NotVoter(self.self_id));
     }
-    if self.committed_cfg.is_joint()
+    if self.pending_install_through.is_some()
+      || self.committed_cfg.is_joint()
       || self.latest_cfg().is_joint()
       || self.reconfig_state.is_some()
       || self.has_uncommitted_config()
@@ -364,12 +366,11 @@ impl Replica {
   }
 
   pub(super) fn try_drive_reconfig(&mut self, out: &mut Vec<Action>) {
-    if self.fenced {
+    if self.fenced || self.pending_install_through.is_some() {
       return;
     }
     let Some(reconf) = self.reconfig_state.clone() else {
       if self.has_pending_effective_config()
-        && self.pending_snap_through.is_none()
         && self.committed_cfg.is_voter(self.self_id)
         && self.proposer_map.is_empty()
         && self.unpersisted_slots.is_empty()
@@ -466,7 +467,7 @@ impl Replica {
 
   fn drive_reconfig_padding(&mut self, effective_slot: Slot, out: &mut Vec<Action>) {
     if self.fenced
-      || self.pending_snap_through.is_some()
+      || self.pending_install_through.is_some()
       || self.durable_next_commit_slot >= effective_slot.0
     {
       return;
@@ -479,11 +480,6 @@ impl Replica {
       return;
     }
     let mut buf = StepBuf::new(self.next_commit_slot);
-    if !self.incarnation_persisted {
-      buf
-        .dur_rec
-        .push(PersistRecord::Incarnation(self.incarnation));
-    }
     let noop_payload = ConfigCmd::encode_noop();
     let mut launched = false;
     for raw in start..end {
@@ -518,6 +514,11 @@ impl Replica {
       launched = true;
     }
     if launched {
+      if !self.incarnation_persisted {
+        buf
+          .dur_rec
+          .push(PersistRecord::Incarnation(self.incarnation));
+      }
       buf.dur_rec.push(PersistRecord::Seq {
         next_seq: self.next_seq,
       });
