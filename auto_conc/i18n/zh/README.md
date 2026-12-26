@@ -1,6 +1,6 @@
 # auto_conc
 
-面向多接口、多令牌并发调用的自适应并发调度器，运行在 [hio](https://docs.rs/hio) 单核异步运行时上。
+面向多接口、多令牌并发调用的自适应并发调度器，通过 `hio_trait::IoDriver` 抽象运行在 [hio_exec](https://docs.rs/hio_exec) 单核异步执行器上。
 
 上游服务的真实限流阈值往往随时间与密钥配额动态变化，固定并发数要么浪费吞吐，要么反复触发限流。
 
@@ -8,53 +8,46 @@
 
 ## 使用
 
-Linux 默认启用 `hio/uring`。应用同时启用 `hio/epoll` 后，若内核或容器禁用 `io_uring`，运行时会自动回落到 `epoll`。仅用 `epoll` 时，应用需关闭本库和 `hio` 的默认特性，并启用 `hio/epoll`。
+`auto_conc` 不启用任何默认特性（`default = []`），仅依赖 `hio_exec`；调用方提供任意 `hio_trait::IoDriver` 实现即可通过 `Executor::try_block_on` 驱动调度器（完整可运行示例见 `examples/sim.rs`）。
 
 ```rust
-//! 自适应单槽位调度演示：获取租约、上报首字节耗时、处理限流冷却与读取快照
-//!
-//! cargo run -p auto_conc --example sim
+use std::{rc::Rc, time::Duration};
 
-use std::{num::NonZeroU16, time::Duration};
+use auto_conc::{Acquire, DEFAULT_MAX, Hub, Outcome, Prio, SlotSet};
+use hio_exec::Executor;
+use hio_trait::{IoDriver, IoResult};
 
-use auto_conc::{Acquire, Cfg, Hub, Outcome, Prio, SlotSet};
+fn run_demo<D: IoDriver>(driver: Rc<D>) -> IoResult<()> {
+  Executor::new(driver).try_block_on(async {
+    let hub = Hub::new(2, DEFAULT_MAX);
+    let mut avoid = SlotSet::new(2);
 
-#[hio::main]
-async fn main() {
-  let hub = Hub::with_cfg(
-    2,
-    Cfg {
-      max_conc: NonZeroU16::new(64).unwrap(),
-      ..Cfg::default()
-    },
-  );
-  let mut avoid = SlotSet::new(2);
+    // 默认以 New 优先级申请首个健康槽位
+    if let Acquire::Lease(mut lease) = hub.acquire(Prio::New, &avoid).await {
+      let slot = lease.slot();
+      // 在收到首块响应数据时喂入 TTFT
+      lease.on_first_byte(Duration::from_millis(120));
+      // 模拟该槽位返回 429 并获取建议冷却时长
+      let wait = lease.settle(Outcome::Congest {
+        severity: 1.0,
+        retry_after: Some(Duration::from_millis(50)),
+        tok: 0,
+      });
+      avoid.set(slot);
+      println!("slot {slot} backed off, cool={wait:?}");
+    }
 
-  // 以 New 优先级申请首个可用槽位
-  if let Acquire::Lease(mut lease) = hub.acquire(Prio::New, &avoid).await {
-    let slot = lease.slot();
-    // 在收到首个有效响应数据时及时上报首字节耗时
-    lease.on_first_byte(Duration::from_millis(120));
-    // 模拟该槽位触发 429 限流并取得冷却建议时长
-    let wait = lease.settle(Outcome::Congest {
-      severity: 1.0,
-      retry_after: Some(Duration::from_millis(50)),
-      tok: 0,
-    });
-    avoid.set(slot);
-    println!("slot {slot} backed off, cool={wait:?}");
-  }
+    // 重试时避开处于冷却的槽位，立即选中其余槽位
+    if let Acquire::Lease(mut lease) = hub.acquire(Prio::Retry, &avoid).await {
+      let slot = lease.slot();
+      lease.on_first_byte(Duration::from_millis(90));
+      lease.settle(Outcome::Ok { tok: 420 });
+      println!("retry succeeded on slot {slot}");
+    }
 
-  // 重试时跳过已冷却槽位，立即调度到另一健康槽位
-  if let Acquire::Lease(mut lease) = hub.acquire(Prio::Retry, &avoid).await {
-    let slot = lease.slot();
-    lease.on_first_byte(Duration::from_millis(90));
-    lease.settle(Outcome::Ok { tok: 420 });
-    println!("retry succeeded on slot {slot}");
-  }
-
-  let snap = hub.snap();
-  println!("peak={} cap={} tok={}", snap.peak, snap.cap, snap.tok);
+    let snap = hub.snap();
+    println!("peak={} cap={} tok={}", snap.peak, snap.cap, snap.tok);
+  })
 }
 ```
 

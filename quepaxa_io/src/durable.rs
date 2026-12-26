@@ -1,5 +1,6 @@
-//! Durable persistence records, write-ahead tokens, and CRC32-verified snapshots.
+//! Durable persistence records, write-ahead tokens, and CRC32C-verified snapshots.
 
+use crc32c_simd::{Crc32cHasher, crc32c};
 use memento_hash::NodeId;
 
 use crate::{
@@ -8,25 +9,25 @@ use crate::{
   register::Register,
 };
 
-/// Computes the standard IEEE CRC32 checksum of `data` via `crc32fast`.
+/// Computes the Castagnoli CRC32C checksum of `data` via `crc32c_simd`.
 #[must_use]
 #[inline]
 pub fn crc32(data: &[u8]) -> u32 {
-  crc32fast::hash(data)
+  crc32c(data)
 }
 
-/// Computes the standard IEEE CRC32 checksum across `parts` without copying.
+/// Computes the Castagnoli CRC32C checksum across `parts` without copying.
 #[must_use]
 #[inline]
 pub fn crc32_slices(parts: &[&[u8]]) -> u32 {
-  let mut hasher = crc32fast::Hasher::new();
+  let mut hasher = Crc32cHasher::new();
   for part in parts {
     hasher.update(part);
   }
   hasher.finalize()
 }
 
-/// Compacted application snapshot marker with IEEE CRC32 integrity checksum.
+/// Compacted application snapshot marker with Castagnoli CRC32C integrity checksum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
   /// Highest log slot covered by this snapshot (inclusive).
@@ -87,24 +88,30 @@ impl Snapshot {
     self
   }
 
-  /// Verifies checksum, embedded voter configurations, and sorted unique origin watermarks.
+  /// Verifies embedded voter configurations and sorted unique origin watermarks without re-hashing `state_byte`.
   #[must_use]
   #[inline]
-  pub fn verify(&self) -> bool {
+  pub fn verify_meta(&self) -> bool {
     let watermarks_ok = self
       .origin_watermarks
       .windows(2)
       .all(|pair| pair[0].0 < pair[1].0);
-    crc32(&self.state_byte) == self.crc32
-      && self
-        .voter_cfg
-        .as_ref()
-        .is_none_or(|vc| vc.validate().is_ok())
+    self
+      .voter_cfg
+      .as_ref()
+      .is_none_or(|vc| vc.validate().is_ok())
       && self
         .pending_cfg
         .as_ref()
         .is_none_or(|pc| pc.validate().is_ok())
       && watermarks_ok
+  }
+
+  /// Verifies checksum, embedded voter configurations, and sorted unique origin watermarks.
+  #[must_use]
+  #[inline]
+  pub fn verify(&self) -> bool {
+    crc32(&self.state_byte) == self.crc32 && self.verify_meta()
   }
 }
 

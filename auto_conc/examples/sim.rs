@@ -2,59 +2,17 @@
 //!
 //! cargo run -p auto_conc --example sim
 
-use std::{
-  num::NonZeroU16,
-  rc::Rc,
-  thread::{self, Thread},
-  time::Duration,
-};
+use std::time::Duration;
 
-use auto_conc::{Acquire, Cfg, Hub, Outcome, Prio, SlotSet};
-use hio_exec::Executor;
-use hio_trait::{IoDriver, IoResult, RemoteWake};
+use auto_conc::{Acquire, DEFAULT_MAX, Hub, Outcome, Prio, SlotSet};
+use hio_trait::IoResult;
 
-#[derive(Clone)]
-struct ParkWake(Thread);
+#[path = "../tests/common/mod.rs"]
+mod common;
 
-impl RemoteWake for ParkWake {
-  fn wake(&self) -> IoResult<()> {
-    self.0.unpark();
-    Ok(())
-  }
-}
-
-struct ParkDriver(Thread);
-
-impl IoDriver for ParkDriver {
-  type Wake = ParkWake;
-
-  fn flush_submit(&self) -> IoResult<usize> {
-    Ok(0)
-  }
-
-  fn submit_wait(&self, timeout: Option<Duration>) -> IoResult<usize> {
-    match timeout {
-      Some(dur) => thread::park_timeout(dur),
-      None => thread::park(),
-    }
-    Ok(0)
-  }
-
-  fn local_wake(&self) -> Self::Wake {
-    ParkWake(self.0.clone())
-  }
-}
-
-fn main() {
-  let exec = Executor::new(Rc::new(ParkDriver(thread::current())));
-  let _ = exec.try_block_on(async {
-    let hub = Hub::with_cfg(
-      2,
-      Cfg {
-        max_conc: NonZeroU16::new(64).unwrap(),
-        ..Cfg::default()
-      },
-    );
+fn main() -> IoResult<()> {
+  common::block_on(async {
+    let hub = Hub::new(2, DEFAULT_MAX);
     let mut avoid = SlotSet::new(2);
 
     // Acquire first healthy slot with default New priority
@@ -82,5 +40,5 @@ fn main() {
 
     let snap = hub.snap();
     println!("peak={} cap={} tok={}", snap.peak, snap.cap, snap.tok);
-  });
+  })
 }

@@ -4,7 +4,7 @@
 
 # auto_conc
 
-An adaptive concurrency scheduler for multi-interface, multi-token concurrent calls, running on the [hio](https://docs.rs/hio) single-core async runtime.
+An adaptive concurrency scheduler for multi-interface, multi-token concurrent calls, running on the [hio_exec](https://docs.rs/hio_exec) single-core async executor through the `hio_trait::IoDriver` abstraction.
 
 The actual rate-limit thresholds of upstream services often shift dynamically over time and across key quotas; a fixed concurrency level either wastes throughput or repeatedly trips the limiter.
 
@@ -21,53 +21,46 @@ The actual rate-limit thresholds of upstream services often shift dynamically ov
 
 ## Usage
 
-On Linux, `hio/uring` is enabled by default. If the application also enables `hio/epoll` and the kernel or container disables `io_uring`, the runtime automatically falls back to `epoll`. To use `epoll` exclusively, the application must disable the default features of this library and `hio`, and enable `hio/epoll`.
+`auto_conc` enables no default features (`default = []`) and depends only on `hio_exec`; callers drive the scheduler with any `hio_trait::IoDriver` implementation through `Executor::try_block_on` (see `examples/sim.rs` for the runnable demo).
 
 ```rust
-//! Adaptive single-slot scheduling demo: acquire a lease, report time-to-first-byte, handle rate-limit cooldown, and read a snapshot
-//!
-//! cargo run -p auto_conc --example sim
+use std::{rc::Rc, time::Duration};
 
-use std::{num::NonZeroU16, time::Duration};
+use auto_conc::{Acquire, DEFAULT_MAX, Hub, Outcome, Prio, SlotSet};
+use hio_exec::Executor;
+use hio_trait::{IoDriver, IoResult};
 
-use auto_conc::{Acquire, Cfg, Hub, Outcome, Prio, SlotSet};
+fn run_demo<D: IoDriver>(driver: Rc<D>) -> IoResult<()> {
+  Executor::new(driver).try_block_on(async {
+    let hub = Hub::new(2, DEFAULT_MAX);
+    let mut avoid = SlotSet::new(2);
 
-#[hio::main]
-async fn main() {
-  let hub = Hub::with_cfg(
-    2,
-    Cfg {
-      max_conc: NonZeroU16::new(64).unwrap(),
-      ..Cfg::default()
-    },
-  );
-  let mut avoid = SlotSet::new(2);
+    // Acquire first healthy slot with default New priority
+    if let Acquire::Lease(mut lease) = hub.acquire(Prio::New, &avoid).await {
+      let slot = lease.slot();
+      // Feed TTFT right after the first response data chunk arrives
+      lease.on_first_byte(Duration::from_millis(120));
+      // Simulate upstream 429 on this slot and capture suggested cooldown
+      let wait = lease.settle(Outcome::Congest {
+        severity: 1.0,
+        retry_after: Some(Duration::from_millis(50)),
+        tok: 0,
+      });
+      avoid.set(slot);
+      println!("slot {slot} backed off, cool={wait:?}");
+    }
 
-  // Acquire the first available slot with New priority
-  if let Acquire::Lease(mut lease) = hub.acquire(Prio::New, &avoid).await {
-    let slot = lease.slot();
-    // Report first-byte latency promptly when the first valid response data is received
-    lease.on_first_byte(Duration::from_millis(120));
-    // Simulate the slot hitting a 429 rate limit and obtain the suggested cooldown duration
-    let wait = lease.settle(Outcome::Congest {
-      severity: 1.0,
-      retry_after: Some(Duration::from_millis(50)),
-      tok: 0,
-    });
-    avoid.set(slot);
-    println!("slot {slot} backed off, cool={wait:?}");
-  }
+    // Retry avoids the cooled slot and picks the remaining slot immediately
+    if let Acquire::Lease(mut lease) = hub.acquire(Prio::Retry, &avoid).await {
+      let slot = lease.slot();
+      lease.on_first_byte(Duration::from_millis(90));
+      lease.settle(Outcome::Ok { tok: 420 });
+      println!("retry succeeded on slot {slot}");
+    }
 
-  // On retry, skip cooled slots and immediately schedule onto another healthy slot
-  if let Acquire::Lease(mut lease) = hub.acquire(Prio::Retry, &avoid).await {
-    let slot = lease.slot();
-    lease.on_first_byte(Duration::from_millis(90));
-    lease.settle(Outcome::Ok { tok: 420 });
-    println!("retry succeeded on slot {slot}");
-  }
-
-  let snap = hub.snap();
-  println!("peak={} cap={} tok={}", snap.peak, snap.cap, snap.tok);
+    let snap = hub.snap();
+    println!("peak={} cap={} tok={}", snap.peak, snap.cap, snap.tok);
+  })
 }
 ```
 

@@ -1,53 +1,15 @@
 //! Integration and discrete-event simulation tests for `auto_conc`.
 
-use std::{
-  cell::RefCell,
-  future::Future,
-  num::NonZeroU16,
-  rc::Rc,
-  thread::{self, Thread},
-  time::Duration,
-};
+mod common;
+
+use std::{cell::RefCell, future::Future, num::NonZeroU16, rc::Rc, time::Duration};
 
 use aok::{OK, Void};
 use auto_conc::{Acquire, Cfg, Hub, Outcome, Phase, Prio, SlotSet};
-use hio_exec::{Executor, sleep, spawn_local, timeout};
-use hio_trait::{IoDriver, IoResult, RemoteWake};
-
-#[derive(Clone)]
-struct ParkWake(Thread);
-
-impl RemoteWake for ParkWake {
-  fn wake(&self) -> IoResult<()> {
-    self.0.unpark();
-    Ok(())
-  }
-}
-
-struct ParkDriver(Thread);
-
-impl IoDriver for ParkDriver {
-  type Wake = ParkWake;
-
-  fn flush_submit(&self) -> IoResult<usize> {
-    Ok(0)
-  }
-
-  fn submit_wait(&self, wait: Option<Duration>) -> IoResult<usize> {
-    match wait {
-      Some(dur) => thread::park_timeout(dur),
-      None => thread::park(),
-    }
-    Ok(0)
-  }
-
-  fn local_wake(&self) -> Self::Wake {
-    ParkWake(self.0.clone())
-  }
-}
+use hio_exec::{sleep, spawn_local, timeout};
 
 fn run_async<F: Future<Output = Void>>(fut: F) -> Void {
-  Executor::new(Rc::new(ParkDriver(thread::current()))).try_block_on(fut)?
+  common::block_on(fut)?
 }
 
 #[ctor::ctor(unsafe)]

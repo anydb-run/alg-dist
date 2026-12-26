@@ -62,6 +62,27 @@ impl Register {
     }
   }
 
+  /// Returns `true` when `agg` matches `first` verbatim (enables zero-duplicate WAL serialization).
+  #[inline]
+  #[must_use]
+  pub fn agg_matches_first(&self) -> bool {
+    matches!((&self.first, &self.agg), (Some(f), Some(a)) if f == a)
+  }
+
+  /// Returns `true` when `prev_agg` matches `first` verbatim.
+  #[inline]
+  #[must_use]
+  pub fn prev_agg_matches_first(&self) -> bool {
+    matches!((&self.first, &self.prev_agg), (Some(f), Some(p)) if f == p)
+  }
+
+  /// Returns `true` when `prev_agg` matches `agg` verbatim.
+  #[inline]
+  #[must_use]
+  pub fn prev_agg_matches_agg(&self) -> bool {
+    matches!((&self.agg, &self.prev_agg), (Some(a), Some(p)) if a == p)
+  }
+
   /// Returns `true` when any recorded slot candidate (`first`, `agg`, or `prev_agg`)
   /// encodes a cluster reconfiguration command.
   #[inline]
