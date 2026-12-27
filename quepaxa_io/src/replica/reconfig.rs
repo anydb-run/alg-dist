@@ -365,6 +365,25 @@ impl Replica {
     }
   }
 
+  // A higher-step reply may already have replaced the proposer's working
+  // payload. Only the pending stage identifies the original configuration slot.
+  pub(super) fn on_config_slot_lost(&mut self, lost: Slot, competing_config: bool) {
+    let Some(pending) = &mut self.reconfig_state else {
+      return;
+    };
+    let next = match pending.stage {
+      ReconfigStage::JointInFlight { slot } if slot == lost => ReconfigStage::WaitingCatchup,
+      ReconfigStage::FinalizeInFlight { slot } if slot == lost => ReconfigStage::JointCommitted,
+      _ => return,
+    };
+    if competing_config {
+      self.reconfig_state = None;
+    } else {
+      pending.stage = next;
+      pending.drain_deadline_tick = None;
+    }
+  }
+
   pub(super) fn try_drive_reconfig(&mut self, out: &mut Vec<Action>) {
     if self.fenced || self.pending_install_through.is_some() {
       return;

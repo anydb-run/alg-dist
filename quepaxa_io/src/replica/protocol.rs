@@ -4,7 +4,7 @@ use memento_hash::NodeId;
 
 use super::{
   Replica,
-  types::{Action, MAX_PIPELINE_GAP, ReconfigStage, RegisterEntry, StepBuf},
+  types::{Action, MAX_PIPELINE_GAP, RegisterEntry, StepBuf},
 };
 use crate::{
   config::{ConfigCmd, VoterConfig},
@@ -221,28 +221,8 @@ impl Replica {
           reason: super::types::DropReason::Preempted,
         });
       }
-      if proposer.is_config_proposal()
-        && own_key != decided_key
-        && let Some(reconf) = &mut self.reconfig_state
-      {
-        match reconf.stage {
-          ReconfigStage::JointInFlight { slot: s } if s == slot => {
-            if decided_is_config {
-              self.reconfig_state = None;
-            } else {
-              reconf.stage = ReconfigStage::WaitingCatchup;
-              reconf.drain_deadline_tick = None;
-            }
-          }
-          ReconfigStage::FinalizeInFlight { slot: s } if s == slot => {
-            if decided_is_config {
-              self.reconfig_state = None;
-            } else {
-              reconf.stage = ReconfigStage::JointCommitted;
-            }
-          }
-          _ => {}
-        }
+      if own_key != decided_key {
+        self.on_config_slot_lost(slot, decided_is_config);
       }
     }
   }

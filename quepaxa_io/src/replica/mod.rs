@@ -561,6 +561,7 @@ impl Replica {
         .filter_map(|(&k, &slot)| slot.filter(|&s| s <= through).map(|s| (k, Some(s))))
         .collect();
       for (key, s) in dropped_keys {
+        self.on_config_slot_lost(s, false);
         if self.live_proposals.remove(&key).is_some() {
           out.push(Action::Dropped {
             key,

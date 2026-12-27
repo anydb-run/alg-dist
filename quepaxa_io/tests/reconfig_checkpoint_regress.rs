@@ -532,3 +532,67 @@ fn r2l4_02_snapshot_voter_cfg_bounds_and_min_step_rejection() -> Void {
   assert_eq!(reply_summary.prev_agg, None);
   OK
 }
+
+#[test]
+fn ul1_53_joint_losing_its_slot_after_adopting_a_higher_step_resumes() -> Void {
+  fn deliver(sim: &mut ReconfigSim, from: NodeId, to: NodeId) -> Void {
+    let idx = sim
+      .queue
+      .iter()
+      .position(|env| env.from == from && env.to == to)
+      .expect("expected peer message");
+    let msg = sim.queue.remove(idx).unwrap();
+    let acts = sim
+      .replica_map
+      .get_mut(&to)
+      .unwrap()
+      .step(Input::Msg(msg))?;
+    sim.apply_act(to, acts);
+    OK
+  }
+
+  let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+  let mut sim = ReconfigSim::new(&[a, b, c]);
+  sim.restart(a);
+  sim.add_candidate(d);
+  let acts = sim.replica_map.get_mut(&a).unwrap().add_learner(d)?;
+  sim.apply_act(a, acts);
+  sim.settle(4);
+
+  // B and C advance an ordinary proposal to step five before A hears of it.
+  let (key, acts) = sim
+    .replica_map
+    .get_mut(&b)
+    .unwrap()
+    .propose(b"lease".to_vec())?;
+  sim.apply_act(b, acts);
+  deliver(&mut sim, b, c)?;
+  deliver(&mut sim, c, b)?;
+  sim.queue.clear();
+
+  let acts = sim
+    .replica_map
+    .get_mut(&a)
+    .unwrap()
+    .begin_reconfig(vec![a, b, d])?;
+  sim.apply_act(a, acts);
+  assert!(sim.queue.iter().any(|env| matches!(&env.msg,
+    Msg::RecordReq { slot: Slot(0), proposal, .. } if ConfigCmd::is_config_payload(&proposal.payload)
+  )));
+  deliver(&mut sim, a, b)?;
+  deliver(&mut sim, b, a)?;
+  assert!(sim.queue.iter().any(|env| env.from == a
+    && matches!(&env.msg,
+      Msg::RecordReq { slot: Slot(0), step, proposal, .. }
+        if *step > FIRST_STEP && proposal.key == key
+    )));
+
+  // No second administrative request: the displaced Joint must use a new slot.
+  sim.settle(24);
+  assert!(sim.decided_keys_by_slot[&Slot(0)].contains(&(key, b"lease".to_vec())));
+  for id in [a, b, d] {
+    assert_eq!(sim.replica_map[&id].committed_cfg().cfg_epoch, 2);
+    assert_eq!(sim.replica_map[&id].member_li(), &[a, b, d]);
+  }
+  OK
+}

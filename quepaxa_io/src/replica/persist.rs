@@ -2,7 +2,7 @@
 
 use super::{
   Replica, merge_origin_watermark,
-  types::{Action, CFG_LAG, DropReason, PersistEffect, ReconfigStage, StepBuf},
+  types::{Action, CFG_LAG, DropReason, PersistEffect, StepBuf},
 };
 use crate::{
   config::{ConfigCmd, VoterConfig, VoterPhase},
@@ -236,20 +236,7 @@ impl Replica {
             reason: DropReason::SnapshotCovered,
           });
         }
-        if p.is_config_proposal()
-          && let Some(reconf) = &mut self.reconfig_state
-        {
-          match reconf.stage {
-            ReconfigStage::JointInFlight { slot: rs } if rs == s => {
-              reconf.stage = ReconfigStage::WaitingCatchup;
-              reconf.drain_deadline_tick = None;
-            }
-            ReconfigStage::FinalizeInFlight { slot: rs } if rs == s => {
-              reconf.stage = ReconfigStage::JointCommitted;
-            }
-            _ => {}
-          }
-        }
+        self.on_config_slot_lost(s, false);
       }
     }
   }
