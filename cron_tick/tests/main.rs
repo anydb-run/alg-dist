@@ -127,6 +127,32 @@ fn dom_and_dow_vixie_semantics() -> Void {
 }
 
 #[test]
+fn stepped_day_fields_preserve_leading_star_semantics() -> Void {
+  // Offsets from 2026-01-01 00:00:00 UTC, excluding the base itself.
+  const BASE: i64 = 1_767_225_600;
+  for (raw, first_day, second_day) in [
+    ("0 0 */2 * 1", 4, 18),  // Jan 5 and Jan 19
+    ("0 0 5 * */2", 35, 63), // Feb 5 and Mar 5
+    ("0 0 1-31/2 * 1", 2, 4),
+    ("0 0 5 * 0-6", 1, 2),
+    ("0 0 */2 * 0-6", 2, 4),
+    ("0 0 5 * 1,*/2", 2, 3),
+    ("0 0 5 * */2,1", 4, 35),
+  ] {
+    let expr = CronExpr::parse(raw)?;
+    assert_eq!(expr, CronExpr::parse(&format!("0 {raw}"))?);
+    let first = expr.next_fire_sec(BASE, 0)?;
+    assert_eq!(first, BASE + first_day * 86_400, "{raw}");
+    assert_eq!(
+      expr.next_fire_sec(first, 0)?,
+      BASE + second_day * 86_400,
+      "{raw}"
+    );
+  }
+  OK
+}
+
+#[test]
 fn leap_year_and_month_rollover() -> Void {
   // 2024-02-28 23:59:30 UTC (1709164770).
   let expr = CronExpr::parse("0 0 29 2 *")?;

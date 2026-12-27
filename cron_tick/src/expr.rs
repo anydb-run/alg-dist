@@ -9,6 +9,7 @@ const MAX_TZ_OFFSET_SEC: i32 = 14 * 3600;
 const MIN_TZ_OFFSET_SEC: i32 = -12 * 3600;
 const SEC_PER_DAY: i64 = 86_400;
 const MAX_SEARCH_YEAR: i32 = 2200;
+const ALL_WEEK: u8 = 0b0111_1111;
 
 /// Parsed standard 5-field (`min hour dom month dow`) or 6-field (`sec min hour dom month dow`) cron expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,8 +20,7 @@ pub struct CronExpr {
   dom_mask: u32,
   month_mask: u16,
   dow_mask: u8,
-  dom_wildcard: bool,
-  dow_wildcard: bool,
+  require_both_days: bool,
 }
 
 impl CronExpr {
@@ -64,8 +64,8 @@ impl CronExpr {
       dom_mask,
       month_mask,
       dow_mask,
-      dom_wildcard: dom_str == "*",
-      dow_wildcard: dow_str == "*",
+      // Vixie cron combines the fields by their leading syntax, including stepped stars.
+      require_both_days: dom_str.starts_with('*') || dow_str.starts_with('*'),
     })
   }
 
@@ -80,7 +80,8 @@ impl CronExpr {
       .ok_or_else(|| Error::InvalidExpr(Box::from("timestamp overflow")))?;
     let (mut epoch_day, mut sod) = div_mod_floor(start_local, SEC_PER_DAY);
     let (mut year, mut month, mut day) = civil_from_epoch_day(epoch_day);
-    let mut dow = if self.dow_wildcard {
+    let dom_only = self.require_both_days && self.dow_mask == ALL_WEEK;
+    let mut dow = if dom_only {
       0
     } else {
       weekday_from_epoch_day(epoch_day)
@@ -93,7 +94,7 @@ impl CronExpr {
         day = 1;
         sod = 0;
         epoch_day = epoch_day_from_civil(year, month, day);
-        if !self.dow_wildcard {
+        if !dom_only {
           dow = weekday_from_epoch_day(epoch_day);
         }
         continue;
@@ -105,13 +106,13 @@ impl CronExpr {
         day = 1;
         sod = 0;
         epoch_day = epoch_day_from_civil(year, month, day);
-        if !self.dow_wildcard {
+        if !dom_only {
           dow = weekday_from_epoch_day(epoch_day);
         }
         continue;
       }
 
-      if self.dow_wildcard {
+      if dom_only {
         if (self.dom_mask & (1_u32 << day)) == 0 {
           let d_rem = self.dom_mask & (!0_u32 << day);
           let next_day = if d_rem == 0 {
@@ -175,11 +176,10 @@ impl CronExpr {
   fn day_matches(&self, dom: u32, dow: u8) -> bool {
     let dom_ok = (self.dom_mask & (1_u32 << dom)) != 0;
     let dow_ok = (self.dow_mask & (1_u8 << dow)) != 0;
-    // Standard Vixie cron semantics: when both dom and dow are restricted, match either (OR).
-    if !self.dom_wildcard && !self.dow_wildcard {
-      dom_ok || dow_ok
-    } else {
+    if self.require_both_days {
       dom_ok && dow_ok
+    } else {
+      dom_ok || dow_ok
     }
   }
 
@@ -241,7 +241,7 @@ fn parse_field(raw: &str, min: u32, max: u32, is_dow: bool) -> Result<u64> {
   }
   if raw == "*" {
     return Ok(if is_dow {
-      0b0111_1111
+      u64::from(ALL_WEEK)
     } else {
       (!0_u64 >> (63 - max)) ^ ((1_u64 << min) - 1)
     });
