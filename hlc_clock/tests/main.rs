@@ -40,10 +40,7 @@ fn _log_init() {
   log_init::init();
 }
 
-#[test]
-fn error_size_within_limit() {
-  assert!(size_of::<HlcErr>() <= 96);
-}
+const _: () = assert!(size_of::<HlcErr>() <= 96);
 
 #[test]
 fn reject_zero_max_drift() {

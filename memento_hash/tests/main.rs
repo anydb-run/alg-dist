@@ -7,10 +7,7 @@ use memento_hash::{
   bucket_in, hash64, jump_hash,
 };
 
-#[test]
-fn error_size_within_limit() {
-  assert!(size_of::<Error>() <= 96);
-}
+const _: () = assert!(size_of::<Error>() <= 96);
 
 #[test]
 fn icode_roundtrip_node_and_shard() -> Void {
@@ -195,10 +192,43 @@ fn memento_large_map_fallback_and_ring_shrink() -> Void {
   assert_eq!(big.active_len(), 9_996);
 
   let mut ring = NodeRing::new(&[NodeId(1), NodeId(2), NodeId(3)])?;
+  // Record baseline ownership for shards 0..256 (ShardId(99) is index 99).
+  let before: Vec<NodeId> = (0..256u64).map(|i| ring.route_shard(ShardId(i))).collect();
   assert_eq!(ring.remove_node(NodeId(3))?, 2);
   assert_eq!(ring.node_count(), 2);
+  let after_rm: Vec<NodeId> = (0..256u64).map(|i| ring.route_shard(ShardId(i))).collect();
+  for (i, &owner) in after_rm.iter().enumerate() {
+    assert!(ring.slot_of(owner).is_some(), "shard {i} owner has no slot");
+    assert_ne!(owner, NodeId(3), "shard {i} routed to removed node");
+    if before[i] != NodeId(3) {
+      assert_eq!(owner, before[i], "shard {i} moved off a surviving node");
+    }
+  }
   assert_eq!(ring.add_node(NodeId(4))?, 2);
-  assert_eq!(ring.route_shard(ShardId(99)), ring.route_shard(ShardId(99)));
+  let after_add: Vec<NodeId> = (0..256u64).map(|i| ring.route_shard(ShardId(i))).collect();
+  let mut moved_to_new = 0usize;
+  for (i, &owner) in after_add.iter().enumerate() {
+    assert!(ring.slot_of(owner).is_some(), "shard {i} owner has no slot");
+    assert_ne!(owner, NodeId(3), "shard {i} routed to removed node");
+    if owner != NodeId(4) {
+      assert_eq!(owner, after_rm[i], "shard {i} moved off a surviving node");
+    }
+    if before[i] == NodeId(3) {
+      // Removed slot reuse: shards held by NodeId(3) move to NodeId(4).
+      assert_eq!(owner, NodeId(4), "shard {i} did not follow slot reuse");
+    } else {
+      assert_eq!(owner, before[i], "shard {i} changed from stable owner");
+    }
+    if owner == NodeId(4) {
+      moved_to_new += 1;
+    }
+  }
+  // ShardId(99) is checked explicitly and matches index 99 above.
+  let shard99 = ring.route_shard(ShardId(99));
+  assert_eq!(shard99, after_add[99]);
+  assert_ne!(shard99, NodeId(3));
+  assert!(ring.slot_of(shard99).is_some());
+  assert!(moved_to_new > 0, "no shard moved to the new node");
   OK
 }
 

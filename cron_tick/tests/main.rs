@@ -11,7 +11,9 @@ fn _log_init() {
 
 #[test]
 fn error_size_and_display() {
-  assert!(size_of::<Error>() <= 96);
+  const {
+    assert!(size_of::<Error>() <= 96);
+  }
   let expr_err = CronExpr::parse("bad").unwrap_err();
   assert!(expr_err.to_string().contains("invalid cron expression"));
   let tz_err = CronExpr::parse("* * * * *")
