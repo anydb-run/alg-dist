@@ -332,7 +332,12 @@ impl Replica {
     }
   }
 
-  pub(super) fn on_env(&mut self, env: Envelope, out: &mut Vec<Action>) {
+  pub(super) fn on_env_inner(
+    &mut self,
+    env: Envelope,
+    drive_reconfig: bool,
+    out: &mut Vec<Action>,
+  ) {
     if env.to != self.self_id {
       return;
     }
@@ -377,7 +382,11 @@ impl Replica {
         }
         let mut buf = StepBuf::new(self.next_commit_slot);
         self.finish_decision(slot, proposal, false, &mut buf);
+        let had_persist = !buf.dur_rec.is_empty() || !buf.pending_commits.is_empty();
         self.flush_step_buf(buf, out);
+        if !self.fenced && !had_persist && self.unpersisted_slots.contains_key(&slot) {
+          self.emit_persist(PersistMode::Append, Vec::new(), Vec::new(), Vec::new(), out);
+        }
       }
       Msg::CatchUpReq { from_slot } => {
         if !self.comm_peer_contains(env.from) {
@@ -388,7 +397,9 @@ impl Replica {
           self.note_peer_committed(env.from, Slot(prev));
         }
         self.on_catch_up_req(env.from, from_slot, out);
-        self.try_drive_reconfig(out);
+        if drive_reconfig {
+          self.try_drive_reconfig(out);
+        }
       }
       Msg::CatchUpReply {
         entry_li,
@@ -416,7 +427,9 @@ impl Replica {
             }));
           }
         }
-        self.try_drive_reconfig(out);
+        if drive_reconfig {
+          self.try_drive_reconfig(out);
+        }
       }
     }
   }

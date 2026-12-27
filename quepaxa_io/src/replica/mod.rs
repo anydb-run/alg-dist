@@ -392,6 +392,38 @@ impl Replica {
     Ok(out)
   }
 
+  /// Returns whether inbound `msg` requires a persistence barrier before acknowledgement.
+  #[inline]
+  #[must_use]
+  pub fn needs_persist_for_env(&self, msg: &Msg) -> bool {
+    match msg {
+      Msg::Heartbeat { .. } | Msg::CatchUpReq { .. } => {
+        self.reconfig_state.is_some() || self.has_pending_effective_config()
+      }
+      Msg::RecordReq { .. }
+      | Msg::RecordReply { .. }
+      | Msg::Decided { .. }
+      | Msg::CatchUpReply { .. } => true,
+    }
+  }
+
+  /// Returns whether reconfiguration driving may be deferred for `msg` under permit pressure.
+  #[inline]
+  #[must_use]
+  pub const fn can_defer_reconfig_for_env(msg: &Msg) -> bool {
+    matches!(msg, Msg::Heartbeat { .. } | Msg::CatchUpReq { .. })
+  }
+
+  /// Processes one inbound envelope with explicit reconfiguration-driving control.
+  pub fn step_env(&mut self, env: Envelope, drive_reconfig: bool) -> ConsensusResult<Vec<Action>> {
+    if self.fenced {
+      return Err(ConsensusErr::Fenced);
+    }
+    let mut out = Vec::new();
+    self.on_env_inner(env, drive_reconfig, &mut out);
+    Ok(out)
+  }
+
   /// Processes one external event and returns ordered side effects to execute.
   pub fn step(&mut self, input: Input) -> ConsensusResult<Vec<Action>> {
     if let Input::StorageFailed = input {
@@ -405,7 +437,7 @@ impl Replica {
     }
     let mut out = Vec::new();
     match input {
-      Input::Msg(env) => self.on_env(env, &mut out),
+      Input::Msg(env) => self.on_env_inner(env, true, &mut out),
       Input::Tick => self.on_tick_inner(true, &mut out),
       Input::Propose { payload } => {
         self.on_propose(payload, &mut out)?;

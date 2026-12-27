@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use aok::{OK, Void};
 use memento_hash::NodeId;
 use quepaxa_io::{
-  Action, ConfigCmd, Envelope, FIRST_STEP, Input, LEADER_PRIORITY, Msg, PersistId, Proposal,
-  Replica, Slot, Snapshot, Summary, ValueKey,
+  Action, ConfigCmd, Envelope, FIRST_STEP, Input, LEADER_PRIORITY, Msg, PersistId, PersistMode,
+  Proposal, Replica, Slot, Snapshot, Summary, ValueKey,
 };
 
 use super::{
@@ -382,5 +382,174 @@ fn ar31_03_step_persisted_with_accounts_drain_before_reconfig() -> Void {
     assert_eq!(commit_emitted, Some(0));
     assert_eq!(has_slot_req(&commit_out, Slot(3), true), allow_reconfig);
   }
+  OK
+}
+
+#[test]
+fn cs2_02_step_env_and_needs_persist_gating() -> Void {
+  let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+  let mut rep = Replica::new(cfg_for(a, &[a, b, c]))?;
+  let hb = Msg::Heartbeat {
+    sender: d,
+    committed_slot: None,
+  };
+  let catch_req = Msg::CatchUpReq { from_slot: Slot(0) };
+  let sample_proposal = Proposal {
+    priority: LEADER_PRIORITY,
+    key: ValueKey {
+      origin: b,
+      incarnation: 0,
+      seq: 1,
+    },
+    payload: b"app-payload".to_vec(),
+  };
+
+  assert!(!rep.needs_persist_for_env(&hb));
+  assert!(!rep.needs_persist_for_env(&catch_req));
+  assert!(Replica::can_defer_reconfig_for_env(&hb));
+  assert!(Replica::can_defer_reconfig_for_env(&catch_req));
+  for msg in [
+    Msg::RecordReq {
+      slot: Slot(0),
+      step: FIRST_STEP,
+      cfg_epoch: 0,
+      req_incarnation: 1,
+      proposal: sample_proposal.clone(),
+    },
+    Msg::RecordReply {
+      slot: Slot(0),
+      req_step: FIRST_STEP,
+      cfg_epoch: 0,
+      req_incarnation: 1,
+      summary: Summary {
+        step: FIRST_STEP,
+        first: None,
+        prev_agg: None,
+      },
+    },
+    Msg::Decided {
+      slot: Slot(0),
+      proposal: sample_proposal.clone(),
+    },
+    Msg::CatchUpReply {
+      entry_li: Vec::new(),
+      snap_slot: None,
+    },
+  ] {
+    assert!(rep.needs_persist_for_env(&msg));
+    assert!(!Replica::can_defer_reconfig_for_env(&msg));
+  }
+
+  let _ = rep.begin_reconfig(vec![a, b, d])?;
+  assert!(rep.needs_persist_for_env(&hb));
+  assert!(rep.needs_persist_for_env(&catch_req));
+  assert!(Replica::can_defer_reconfig_for_env(&hb));
+  assert!(Replica::can_defer_reconfig_for_env(&catch_req));
+
+  let hb_env = Envelope {
+    from: d,
+    to: a,
+    msg: hb.clone(),
+  };
+  let deferred = rep.step_env(hb_env.clone(), false)?;
+  assert!(
+    !deferred
+      .iter()
+      .any(|act| matches!(act, Action::Persist { .. })),
+    "deferred heartbeat must not emit persist, got {deferred:?}"
+  );
+  let driven = rep.step_env(hb_env, true)?;
+  assert!(
+    driven
+      .iter()
+      .any(|act| matches!(act, Action::Persist { .. })),
+    "driven heartbeat must persist Joint config, got {driven:?}"
+  );
+  assert!(has_slot_req(&driven, Slot(0), true));
+  let _ = ack_all(&mut rep, driven, &mut Vec::new());
+
+  let decided = rep.step_env(
+    Envelope {
+      from: b,
+      to: a,
+      msg: Msg::Decided {
+        slot: Slot(0),
+        proposal: Proposal {
+          priority: 0,
+          key: ValueKey {
+            origin: a,
+            incarnation: 1,
+            seq: 1,
+          },
+          payload: ConfigCmd::Joint {
+            cfg_epoch: 1,
+            old_li: vec![a, b, c],
+            new_li: vec![a, b, d],
+          }
+          .encode(),
+        },
+      },
+    },
+    true,
+  )?;
+  let _ = ack_all(&mut rep, decided, &mut Vec::new());
+  assert!(rep.has_pending_effective_config());
+  assert!(rep.needs_persist_for_env(&hb));
+
+  let pending_out = rep.step_env(
+    Envelope {
+      from: d,
+      to: a,
+      msg: hb,
+    },
+    false,
+  )?;
+  assert!(
+    !pending_out
+      .iter()
+      .any(|act| matches!(act, Action::Persist { .. })),
+    "pending effective config heartbeat with deferral must not emit persist, got {pending_out:?}"
+  );
+  OK
+}
+
+#[test]
+fn cs2_02_duplicate_decided_while_unpersisted_emits_persist_barrier() -> Void {
+  let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3));
+  let mut rep = Replica::new(cfg_for(a, &[a, b, c]))?;
+  let env = Envelope {
+    from: b,
+    to: a,
+    msg: Msg::Decided {
+      slot: Slot(0),
+      proposal: Proposal {
+        priority: LEADER_PRIORITY,
+        key: ValueKey {
+          origin: b,
+          incarnation: 0,
+          seq: 1,
+        },
+        payload: b"barrier-value".to_vec(),
+      },
+    },
+  };
+  let first = rep.step_env(env.clone(), true)?;
+  let _first_pid = first_pid(&first);
+  let second = rep.step_env(env.clone(), true)?;
+  assert!(
+    second.iter().any(|act| matches!(
+      act,
+      Action::Persist { mode: PersistMode::Append, records, .. } if records.is_empty()
+    )),
+    "duplicate Decided while slot unpersisted must emit empty append persist barrier, got {second:?}"
+  );
+  let _ = ack_all(&mut rep, first, &mut Vec::new());
+  let third = rep.step_env(env, true)?;
+  assert!(
+    !third
+      .iter()
+      .any(|act| matches!(act, Action::Persist { .. })),
+    "duplicate Decided after persistence ack must not emit persist, got {third:?}"
+  );
   OK
 }
