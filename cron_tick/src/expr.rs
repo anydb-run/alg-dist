@@ -24,6 +24,14 @@ pub struct CronExpr {
 }
 
 impl CronExpr {
+  /// Validates a fixed offset before a schedule is stored or evaluated.
+  pub fn validate_tz_offset(offset: i32) -> Result<()> {
+    if !(MIN_TZ_OFFSET_SEC..=MAX_TZ_OFFSET_SEC).contains(&offset) {
+      return Err(Error::InvalidTz);
+    }
+    Ok(())
+  }
+
   /// Parses a 5-field, 6-field, or standard macro cron expression string.
   pub fn parse(raw: &str) -> Result<Self> {
     let expanded = expand_macro(raw.trim());
@@ -71,9 +79,7 @@ impl CronExpr {
 
   /// Computes the smallest Unix timestamp strictly greater than `after_unix_sec` matching this schedule.
   pub fn next_fire_sec(&self, after_unix_sec: i64, tz_offset_sec: i32) -> Result<i64> {
-    if !(MIN_TZ_OFFSET_SEC..=MAX_TZ_OFFSET_SEC).contains(&tz_offset_sec) {
-      return Err(Error::InvalidTz);
-    }
+    Self::validate_tz_offset(tz_offset_sec)?;
     let start_local = after_unix_sec
       .checked_add(i64::from(tz_offset_sec))
       .and_then(|v| v.checked_add(1))
