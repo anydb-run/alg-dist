@@ -8,8 +8,9 @@ mod reconfig_sim;
 use ack::{ack_all, all_envelopes};
 use memento_hash::NodeId;
 use quepaxa_io::{
-  Action, CFG_LAG, ConsensusErr, DropReason, Envelope, FIRST_STEP, Input, LEADER_PRIORITY, Msg,
-  PersistMode, PersistRecord, Proposal, Replica, Slot, Snapshot, ValueKey, VoterConfig, VoterPhase,
+  Action, CFG_LAG, ConfigCmd, ConsensusErr, DropReason, Envelope, FIRST_STEP, Input,
+  LEADER_PRIORITY, Msg, PersistMode, PersistRecord, Proposal, Replica, Slot, Snapshot, ValueKey,
+  VoterConfig, VoterPhase,
 };
 use reconfig_sim::{ReconfigSim, cfg_for};
 
@@ -355,5 +356,145 @@ fn ur2_01_install_snapshot_with_already_scheduled_epoch_does_not_duplicate_confi
   let rec_a = sim.replica_map.get(&a).ok_or("missing restarted a")?;
   assert_eq!(rec_a.snap_through(), Some(Slot(80)));
   assert_eq!(rec_a.committed_cfg().cfg_epoch, 1);
+  Ok(())
+}
+
+#[test]
+fn ul1_56_snapshot_preserves_decided_joint_across_activation_and_recovery() -> TestRes {
+  let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+  let cfg = cfg_for(b, &[a, b, c]);
+  let mut rep = Replica::new(cfg.clone()).map_err(|e| e.to_string())?;
+  let genesis = rep.committed_cfg().clone();
+  let mut disk = Vec::new();
+  let cmd = ConfigCmd::Joint {
+    cfg_epoch: 1,
+    old_li: vec![a, b, c],
+    new_li: vec![a, b, d],
+  };
+  let acts = rep
+    .step(Input::Msg(Envelope {
+      from: a,
+      to: b,
+      msg: Msg::Decided {
+        slot: Slot(0),
+        proposal: Proposal {
+          priority: LEADER_PRIORITY,
+          key: ValueKey {
+            origin: a,
+            incarnation: 1,
+            seq: 1,
+          },
+          payload: cmd.encode(),
+        },
+      },
+    }))
+    .map_err(|e| e.to_string())?;
+  let joint = cmd.into_voter_config(Slot(CFG_LAG));
+  let stale = |s| Snapshot::new_with_cfg(Slot(s), vec![], genesis.clone());
+
+  // The commit is queued, but the public durable frontier must not move before the ack.
+  assert_eq!(rep.next_commit_slot(), Slot(0));
+  assert!(
+    acts
+      .iter()
+      .any(|act| matches!(act, Action::Persist { records, .. }
+        if records.contains(&PersistRecord::CommitFrontier { next_commit_slot: 1 })
+      ))
+  );
+  assert_eq!(
+    rep.step(Input::InstallSnapshot(stale(CFG_LAG))),
+    Err(ConsensusErr::CorruptSnapshot)
+  );
+  let _ = ack_all(&mut rep, acts, &mut disk);
+  assert_eq!(rep.latest_cfg(), &joint);
+  assert_eq!(rep.committed_cfg(), &genesis);
+
+  let mut other = joint.clone();
+  other.phase = VoterPhase::Joint {
+    old_li: vec![a, b, c],
+    new_li: vec![b, c, d],
+  };
+  let mut shifted = joint.clone();
+  shifted.effective_slot = Slot(CFG_LAG + 1);
+  for bad in [
+    stale(CFG_LAG),
+    stale(1),
+    stale(1).with_pending_cfg(Some(other.clone())),
+    stale(1).with_pending_cfg(Some(shifted)),
+    Snapshot::new_with_cfg(Slot(CFG_LAG), vec![], other),
+  ] {
+    assert_eq!(
+      rep.step(Input::InstallSnapshot(bad)),
+      Err(ConsensusErr::CorruptSnapshot)
+    );
+  }
+  assert_eq!(rep.snap_through(), None);
+  assert_eq!(rep.latest_cfg(), &joint);
+
+  // The snapshot records the active configuration of the next slot.
+  for snap in [
+    stale(CFG_LAG - 2).with_pending_cfg(Some(joint.clone())),
+    Snapshot::new_with_cfg(Slot(CFG_LAG - 1), vec![], joint.clone()),
+  ] {
+    let through = snap.through_slot;
+    let install = rep
+      .step(Input::InstallSnapshot(snap))
+      .map_err(|e| e.to_string())?;
+    let follow = ack_all(&mut rep, install, &mut disk);
+    assert!(
+      !follow
+        .iter()
+        .any(|act| matches!(act, Action::ConfigChanged { .. }))
+    );
+    let recovered = Replica::recover(cfg.clone(), &disk, 4).map_err(|e| e.to_string())?;
+    assert_eq!(recovered.snap_through(), Some(through));
+    assert_eq!(
+      rep.committed_cfg(),
+      if through.0 + 1 == CFG_LAG {
+        &joint
+      } else {
+        &genesis
+      }
+    );
+    assert_eq!(recovered.committed_cfg(), rep.committed_cfg());
+    assert_eq!(recovered.latest_cfg(), &joint);
+  }
+  Ok(())
+}
+
+#[test]
+fn ul1_56_snapshot_cannot_erase_an_earlier_install_awaiting_ack() -> TestRes {
+  let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+  let cfg = cfg_for(b, &[a, b, c]);
+  let mut rep = Replica::new(cfg.clone()).map_err(|e| e.to_string())?;
+  let genesis = rep.committed_cfg().clone();
+  let joint = VoterConfig {
+    cfg_epoch: 1,
+    effective_slot: Slot(10 + CFG_LAG),
+    phase: VoterPhase::Joint {
+      old_li: vec![a, b, c],
+      new_li: vec![a, b, d],
+    },
+  };
+  let initial =
+    Snapshot::new_with_cfg(Slot(10), vec![], genesis.clone()).with_pending_cfg(Some(joint.clone()));
+  let first = rep
+    .step(Input::InstallSnapshot(initial))
+    .map_err(|e| e.to_string())?;
+  let missing = Snapshot::new_with_cfg(Slot(80), vec![], genesis);
+  assert_eq!(
+    rep.step(Input::InstallSnapshot(missing)),
+    Err(ConsensusErr::CorruptSnapshot)
+  );
+  let valid = Snapshot::new_with_cfg(Slot(80), vec![], joint.clone());
+  let second = rep
+    .step(Input::InstallSnapshot(valid))
+    .map_err(|e| e.to_string())?;
+  let mut disk = Vec::new();
+  let _ = ack_all(&mut rep, first, &mut disk);
+  let _ = ack_all(&mut rep, second, &mut disk);
+  assert_eq!(rep.committed_cfg(), &joint);
+  let recovered = Replica::recover(cfg, &disk, 4).map_err(|e| e.to_string())?;
+  assert_eq!(recovered.committed_cfg(), &joint);
   Ok(())
 }

@@ -330,6 +330,59 @@ impl Replica {
     Ok(())
   }
 
+  // Replace discards all decisions through the snapshot. The replacement must
+  // carry each known configuration until a later epoch has actually taken over.
+  fn validate_snapshot_progress(&self, snap: &Snapshot) -> ConsensusResult<()> {
+    let next = Slot(snap.through_slot.0.saturating_add(1));
+    let active = snap.voter_cfg.as_ref().unwrap_or(&self.committed_cfg);
+    let check = |known: &VoterConfig| {
+      let preserved = if known.effective_slot > next {
+        snap.pending_cfg.as_ref() == Some(known)
+      } else {
+        active == known
+          || (active.cfg_epoch > known.cfg_epoch && active.effective_slot > known.effective_slot)
+      };
+      if preserved {
+        Ok(())
+      } else {
+        Err(ConsensusErr::CorruptSnapshot)
+      }
+    };
+    check(&self.committed_cfg)?;
+    let mut epoch = self.latest_cfg().cfg_epoch;
+    if epoch > self.committed_cfg.cfg_epoch {
+      check(self.latest_cfg())?;
+    }
+
+    // An earlier Replace can be queued before its acknowledgement updates cfg_history.
+    if self.pending_install_through.is_some() {
+      for pending in self.pending_persist.values() {
+        for effect in &pending.effects {
+          if let PersistEffect::InstallSnapshot(prev) = effect {
+            for cfg in prev.voter_cfg.iter().chain(&prev.pending_cfg) {
+              check(cfg)?;
+              epoch = epoch.max(cfg.cfg_epoch);
+            }
+          }
+        }
+      }
+    }
+
+    // Include decisions queued for commit but not yet reflected in cfg_history.
+    for (&slot, proposal) in self
+      .decided_map
+      .range(Slot(self.durable_next_commit_slot)..Slot(self.next_commit_slot))
+    {
+      if let Some(cmd) = ConfigCmd::decode(&proposal.payload)
+        && cmd.cfg_epoch() > epoch
+      {
+        epoch = cmd.cfg_epoch();
+        check(&cmd.into_voter_config(Slot(slot.0.saturating_add(CFG_LAG))))?;
+      }
+    }
+    Ok(())
+  }
+
   pub(super) fn on_install_snapshot(
     &mut self,
     snap: Snapshot,
@@ -367,6 +420,7 @@ impl Replica {
         local_slot: Slot(min_local),
       });
     }
+    self.validate_snapshot_progress(&snap)?;
     let target_through = snap.through_slot;
     let target_next = self
       .next_commit_slot
