@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use memento_hash::NodeId;
 use quepaxa_io::{
@@ -275,7 +275,7 @@ fn plan_a_ar61_01_fast_path_decided_config_not_discarded_by_gap_recovery() {
     let _ = ack_all(rep, acts, disk);
   }
 
-  let mut queue = std::collections::VecDeque::new();
+  let mut queue = VecDeque::new();
   for _ in 0..8 {
     for (rep, disk) in [(&mut rep_b, &mut disk_b), (&mut rep_c, &mut disk_c)] {
       let t = rep.step(Input::Tick).unwrap();
