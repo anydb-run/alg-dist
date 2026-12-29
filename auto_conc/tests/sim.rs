@@ -9,7 +9,7 @@ use auto_conc::{Acquire, Cfg, Hub, Outcome, Phase, Prio, SlotSet};
 use hio_exec::{sleep, spawn_local, timeout};
 
 fn run_async<F: Future<Output = Void>>(fut: F) -> Void {
-  common::block_on(fut)?
+  common::block_on(Box::pin(fut))?
 }
 
 #[ctor::ctor(unsafe)]
